@@ -87,7 +87,11 @@ class UpdatePageUseCase(
             }
         }
         if (request.expectedUpdatedAt != null && !PersistentInstant.same(page.updatedAt, request.expectedUpdatedAt)) {
-            throw ConflictException("Page '$slug' has changed; refresh and retry with current updatedAt")
+            throw ConflictException(
+                "Page '$slug' has changed; refresh and retry with current updatedAt",
+                currentUpdatedAt = page.updatedAt,
+                slug = slug
+            )
         }
 
         val oldSlug = page.slug

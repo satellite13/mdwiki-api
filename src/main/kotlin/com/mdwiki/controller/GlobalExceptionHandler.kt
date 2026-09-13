@@ -3,6 +3,7 @@ package com.mdwiki.controller
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.mdwiki.dto.ApiErrorResponse
 import com.mdwiki.error.AppException
+import com.mdwiki.error.ConflictException
 import org.slf4j.LoggerFactory
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
@@ -36,7 +37,11 @@ class GlobalExceptionHandler(
                 ApiErrorResponse(
                     error = e.errorCode,
                     message = e.message ?: "Application error",
-                    path = request.requestURI
+                    path = request.requestURI,
+                    currentUpdatedAt = (e as? ConflictException)?.currentUpdatedAt,
+                    sectionKey = (e as? ConflictException)?.sectionKey,
+                    currentHash = (e as? ConflictException)?.currentHash,
+                    slug = (e as? ConflictException)?.slug
                 )
             )
     }

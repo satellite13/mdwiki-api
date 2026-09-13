@@ -10,6 +10,8 @@ import com.mdwiki.model.Page
 import com.mdwiki.repository.PageRepository
 import com.mdwiki.service.FrontmatterMetaService
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.extension.ExtendWith
@@ -78,7 +80,7 @@ class PatchSectionUseCaseTest {
                 "editor"
             )
         }
-        assertThrows<ConflictException> {
+        val stalePage = assertThrows<ConflictException> {
             useCase.execute(
                 "note",
                 PatchSectionRequest(
@@ -89,7 +91,10 @@ class PatchSectionUseCaseTest {
                 "editor"
             )
         }
-        assertThrows<ConflictException> {
+        assertEquals(page.updatedAt, stalePage.currentUpdatedAt)
+        assertEquals("note", stalePage.slug)
+
+        val staleHash = assertThrows<ConflictException> {
             useCase.execute(
                 "note",
                 PatchSectionRequest(
@@ -101,6 +106,11 @@ class PatchSectionUseCaseTest {
                 "editor"
             )
         }
+        assertEquals(page.updatedAt, staleHash.currentUpdatedAt)
+        assertEquals("api", staleHash.sectionKey)
+        assertEquals("note", staleHash.slug)
+        assertNotNull(staleHash.currentHash)
+        assertNotEquals("deadbeef", staleHash.currentHash)
     }
 
     @Test

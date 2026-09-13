@@ -32,7 +32,12 @@ class PatchPageUseCase(
             throw ForbiddenException("Page '$slug' is locked and cannot be edited")
         }
         if (!PersistentInstant.same(page.updatedAt, request.expectedUpdatedAt)) {
-            throw ConflictException("Page '$slug' has changed; refresh and retry with current updatedAt")
+            throw ConflictException(
+                "Page '$slug' has changed; refresh and retry with current updatedAt",
+                currentUpdatedAt = page.updatedAt,
+                sectionKey = request.sectionKey,
+                slug = slug
+            )
         }
         val content = page.contentMd ?: ""
         val (searchIn, prefix, suffix) = scopedSlice(content, request.sectionKey, slug)

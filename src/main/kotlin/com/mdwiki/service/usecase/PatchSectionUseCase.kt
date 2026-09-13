@@ -33,7 +33,11 @@ class PatchSectionUseCase(
             throw ForbiddenException("Page '$slug' is locked and cannot be edited")
         }
         if (!PersistentInstant.same(page.updatedAt, request.expectedUpdatedAt)) {
-            throw ConflictException("Page '$slug' has changed; refresh and retry with current updatedAt")
+            throw ConflictException(
+                "Page '$slug' has changed; refresh and retry with current updatedAt",
+                currentUpdatedAt = page.updatedAt,
+                slug = slug
+            )
         }
         val content = page.contentMd ?: ""
         val parsed = MarkdownSectionParser.parse(content)
@@ -41,7 +45,13 @@ class PatchSectionUseCase(
             ?: throw NotFoundException("Section '${request.sectionKey}' not found on page '$slug'")
         val currentHash = SectionIndexService.hashOf(content, section.startOffset, section.endOffset)
         if (request.expectedHash != null && request.expectedHash != currentHash) {
-            throw ConflictException("Section '${request.sectionKey}' has changed; refresh wiki_map")
+            throw ConflictException(
+                "Section '${request.sectionKey}' has changed; refresh wiki_map",
+                currentUpdatedAt = page.updatedAt,
+                sectionKey = request.sectionKey,
+                currentHash = currentHash,
+                slug = slug
+            )
         }
         val from = if (request.mode == PatchSectionMode.BODY) section.bodyStartOffset else section.startOffset
         val suffix = content.substring(section.endOffset)

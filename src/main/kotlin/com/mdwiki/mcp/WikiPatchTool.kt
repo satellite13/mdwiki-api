@@ -1,6 +1,7 @@
 package com.mdwiki.mcp
 
 import com.mdwiki.dto.PatchPageRequest
+import com.mdwiki.mcp.McpSupport.catchingConflict
 import com.mdwiki.mcp.McpSupport.currentUsername
 import com.mdwiki.mcp.McpSupport.parseInstant
 import com.mdwiki.service.PageService
@@ -13,7 +14,7 @@ class WikiPatchTool(private val pageService: PageService) {
 
     @McpTool(
         name = "wiki_patch",
-        description = "Replace an exact markdown fragment. Prefer wiki_patch_section when you have a section key. Optional sectionKey limits the search to that section. oldText must match exactly once unless replaceAll=true."
+        description = "Replace an exact markdown fragment. Prefer wiki_patch_section when you have a section key. Optional sectionKey limits the search to that section. oldText must match exactly once unless replaceAll=true. On conflict returns isError=true with currentUpdatedAt — retry with it, no re-read."
     )
     fun patch(
         @McpToolParam(description = "Slug of the page to patch") slug: String,
@@ -25,7 +26,7 @@ class WikiPatchTool(private val pageService: PageService) {
         replaceAll: Boolean?,
         @McpToolParam(description = "Optional stable section key from wiki_map; oldText is searched only inside that section", required = false)
         sectionKey: String?
-    ): Map<String, Any?> {
+    ): Map<String, Any?> = catchingConflict {
         val result = pageService.patch(
             slug,
             PatchPageRequest(
@@ -37,7 +38,7 @@ class WikiPatchTool(private val pageService: PageService) {
             ),
             currentUsername()
         )
-        return mapOf(
+        mapOf(
             "slug" to result.slug,
             "title" to result.title,
             "replacements" to result.replacements,

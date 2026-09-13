@@ -1,6 +1,7 @@
 package com.mdwiki.mcp
 
 import com.mdwiki.dto.AttachmentResponse
+import com.mdwiki.error.ConflictException
 import org.springframework.security.core.context.SecurityContextHolder
 import java.time.Instant
 import java.time.format.DateTimeParseException
@@ -41,4 +42,23 @@ object McpSupport {
         "url" to attachment.url,
         "createdAt" to attachment.createdAt.toString()
     )
+
+    /** Structured conflict for agents: retry with currentUpdatedAt, no re-read. */
+    fun conflictResult(e: ConflictException): Map<String, Any?> = buildMap {
+        put("isError", true)
+        put("error", "CONFLICT")
+        put("message", e.message)
+        e.slug?.let { put("slug", it) }
+        e.currentUpdatedAt?.let { put("currentUpdatedAt", it.toString()) }
+        e.sectionKey?.let { put("sectionKey", it) }
+        e.currentHash?.let { put("currentHash", it) }
+    }
+
+    inline fun catchingConflict(block: () -> Map<String, Any?>): Map<String, Any?> {
+        return try {
+            block()
+        } catch (e: ConflictException) {
+            conflictResult(e)
+        }
+    }
 }
