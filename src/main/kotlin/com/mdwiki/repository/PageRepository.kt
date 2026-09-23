@@ -63,12 +63,48 @@ interface PageRepository : JpaRepository<Page, UUID> {
      */
     fun findFirstByNormalizedTitle(normalizedTitle: String): Page?
 
+    /**
+     * Подстрочный поиск по title/slug (и normalized_title) для запросов «по имени страницы».
+     * LIKE-метасимволы в query экранируются в сервисе; сюда передаётся уже безопасный pattern.
+     */
+    @Query(
+        value = """
+            SELECT p.* FROM pages p
+            WHERE p.deleted_at IS NULL
+              AND (
+                lower(p.title) LIKE lower(:pattern) ESCAPE '\'
+                OR lower(p.slug) LIKE lower(:pattern) ESCAPE '\'
+                OR coalesce(p.normalized_title, '') LIKE lower(:normalizedPattern) ESCAPE '\'
+              )
+            ORDER BY
+              CASE
+                WHEN lower(p.title) = lower(:rawQuery) THEN 0
+                WHEN lower(p.title) LIKE lower(:prefixPattern) ESCAPE '\' THEN 1
+                WHEN lower(p.slug) = lower(:rawQuery) THEN 2
+                ELSE 3
+              END,
+              length(p.title),
+              p.title
+            LIMIT :limit
+        """,
+        nativeQuery = true
+    )
+    fun searchByTitle(
+        @Param("pattern") pattern: String,
+        @Param("normalizedPattern") normalizedPattern: String,
+        @Param("prefixPattern") prefixPattern: String,
+        @Param("rawQuery") rawQuery: String,
+        @Param("limit") limit: Int
+    ): List<Page>
+
     @Query(
         value = """
             SELECT p.* FROM pages p
             WHERE p.deleted_at IS NULL
               AND p.content_tsv @@ plainto_tsquery('russian', :query)
-            ORDER BY ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
+            ORDER BY
+              (lower(p.title) LIKE lower('%' || :query || '%')) DESC,
+              ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
             LIMIT :limit
         """,
         nativeQuery = true
@@ -83,7 +119,9 @@ interface PageRepository : JpaRepository<Page, UUID> {
               AND (SELECT count(DISTINCT lower(t.name)) FROM page_tags pt
                    JOIN tags t ON t.id = pt.tag_id
                    WHERE pt.page_id = p.id AND lower(t.name) IN (:tags)) = :tagCount
-            ORDER BY ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
+            ORDER BY
+              (lower(p.title) LIKE lower('%' || :query || '%')) DESC,
+              ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
             LIMIT :limit
         """,
         nativeQuery = true
@@ -106,7 +144,9 @@ interface PageRepository : JpaRepository<Page, UUID> {
             FROM pages p
             WHERE p.deleted_at IS NULL
               AND p.content_tsv @@ plainto_tsquery('russian', :query)
-            ORDER BY ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
+            ORDER BY
+              (lower(p.title) LIKE lower('%' || :query || '%')) DESC,
+              ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
             LIMIT :limit
         """,
         nativeQuery = true
@@ -125,7 +165,9 @@ interface PageRepository : JpaRepository<Page, UUID> {
               AND (SELECT count(DISTINCT lower(t.name)) FROM page_tags pt
                    JOIN tags t ON t.id = pt.tag_id
                    WHERE pt.page_id = p.id AND lower(t.name) IN (:tags)) = :tagCount
-            ORDER BY ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
+            ORDER BY
+              (lower(p.title) LIKE lower('%' || :query || '%')) DESC,
+              ts_rank(p.content_tsv, plainto_tsquery('russian', :query)) DESC
             LIMIT :limit
         """,
         nativeQuery = true

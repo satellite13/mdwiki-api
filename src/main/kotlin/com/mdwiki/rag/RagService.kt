@@ -6,10 +6,13 @@ import com.mdwiki.model.PageChunk
 import com.mdwiki.repository.PageChunkRepository
 import com.mdwiki.repository.PageRepository
 import com.mdwiki.service.GraphService
+import com.mdwiki.util.LikePattern
+import com.mdwiki.util.PageSlugNormalizer
 import org.slf4j.LoggerFactory
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.util.UUID
+import kotlin.math.max
 
 @Service
 class RagService(
@@ -24,15 +27,27 @@ class RagService(
 
     private val log = LoggerFactory.getLogger(RagService::class.java)
 
+    enum class CandidateSource { TITLE, FTS, VECTOR, GRAPH }
+
     data class ChunkCandidate(
         val chunkId: UUID, val pageId: UUID, val chunkText: String,
-        val sectionHeading: String?, val pageTitle: String, val pageSlug: String, val score: Double
+        val sectionHeading: String?, val pageTitle: String, val pageSlug: String, val score: Double,
+        val source: CandidateSource = CandidateSource.VECTOR
     )
 
     data class SearchResult(
         val chunkText: String, val sectionHeading: String?,
         val pageTitle: String, val pageSlug: String, val score: Double
     )
+
+    companion object {
+        /** Базовый score для title-match: после rerank поднимаем не ниже этого пола. */
+        const val TITLE_MATCH_FLOOR = 0.95
+        private const val FTS_BASE_SCORE = 0.55
+        private const val GRAPH_BASE_SCORE = 0.3
+        /** Сколько чанков на FTS/title-страницу — иначе cap забивается телом одной страницы. */
+        private const val CHUNKS_PER_PAGE = 2
+    }
 
     @Transactional
     fun indexPage(page: Page) {
@@ -52,7 +67,9 @@ class RagService(
             }
         )
 
-        val texts = savedChunks.map { it.chunkText }
+        val texts = savedChunks.map { chunk ->
+            RagDocumentText.forIndexOrRerank(page.title, chunk.sectionHeading, chunk.chunkText)
+        }
         val embeddings = embedForIndexWithRetry(texts, page.slug)
             ?: throw IllegalStateException("Embedding failed for page '${page.slug}'")
         if (embeddings.size != savedChunks.size) {
@@ -98,9 +115,11 @@ class RagService(
         }
 
         val normalizedTags = tags.map(String::lowercase).distinct()
-        val vectorCandidates = fetchVectorCandidates(query, vectorSearchLimit, normalizedTags)
+        // Title + FTS раньше vector: иначе cap съедает текстовые попадания шумом эмбеддингов.
+        val titleCandidates = fetchTitleCandidates(query, vectorSearchLimit, normalizedTags)
         val ftsCandidates = fetchFtsCandidates(query, vectorSearchLimit, normalizedTags)
-        var allCandidates = (vectorCandidates + ftsCandidates).distinctBy { it.chunkId }
+        val vectorCandidates = fetchVectorCandidates(query, vectorSearchLimit, normalizedTags)
+        var allCandidates = (titleCandidates + ftsCandidates + vectorCandidates).distinctBy { it.chunkId }
 
         if (allCandidates.isEmpty()) {
             log.info("RAG search returned no candidates for query='{}' (elapsedMs={})", query, elapsedMs(startedAt))
@@ -110,27 +129,34 @@ class RagService(
             allCandidates = (allCandidates + fetchGraphCandidates(allCandidates)).distinctBy { it.chunkId }
         }
 
-        // Cap candidates before reranking to limit compute cost
         val cappedCandidates = allCandidates.take(minOf(topK * 3, allCandidates.size))
         val scores = rerankOrFallback(query, cappedCandidates)
-        val results = cappedCandidates.indices
-            .map { index ->
-                val candidate = cappedCandidates[index]
+        val scored = cappedCandidates.indices.map { index ->
+            val candidate = cappedCandidates[index]
+            ScoredCandidate(candidate, combineScore(candidate, scores[index]))
+        }
+        // Title-match всегда выше прочего; внутри групп — по score.
+        val results = scored
+            .sortedWith(
+                compareByDescending<ScoredCandidate> { it.candidate.source == CandidateSource.TITLE }
+                    .thenByDescending { it.score }
+            )
+            .take(topK)
+            .map { scoredCandidate ->
                 SearchResult(
-                    chunkText = candidate.chunkText,
-                    sectionHeading = candidate.sectionHeading,
-                    pageTitle = candidate.pageTitle,
-                    pageSlug = candidate.pageSlug,
-                    score = scores[index]
+                    chunkText = scoredCandidate.candidate.chunkText,
+                    sectionHeading = scoredCandidate.candidate.sectionHeading,
+                    pageTitle = scoredCandidate.candidate.pageTitle,
+                    pageSlug = scoredCandidate.candidate.pageSlug,
+                    score = scoredCandidate.score
                 )
             }
-            .sortedByDescending { it.score }
-            .take(topK)
 
         log.info(
-            "RAG search query='{}' completed in {} ms (vector={}, fts={}, totalDistinct={}, reranked={}, returned={})",
+            "RAG search query='{}' completed in {} ms (title={}, vector={}, fts={}, totalDistinct={}, reranked={}, returned={})",
             query,
             elapsedMs(startedAt),
+            titleCandidates.size,
             vectorCandidates.size,
             ftsCandidates.size,
             allCandidates.size,
@@ -138,6 +164,36 @@ class RagService(
             results.size
         )
         return results
+    }
+
+    private data class ScoredCandidate(val candidate: ChunkCandidate, val score: Double)
+
+    private fun combineScore(candidate: ChunkCandidate, rerankScore: Double): Double {
+        return when (candidate.source) {
+            CandidateSource.TITLE -> max(rerankScore, TITLE_MATCH_FLOOR)
+            CandidateSource.FTS -> max(rerankScore, candidate.score)
+            else -> rerankScore
+        }
+    }
+
+    private fun fetchTitleCandidates(query: String, limit: Int, tags: List<String>): List<ChunkCandidate> {
+        val trimmed = query.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val pattern = LikePattern.contains(trimmed)
+        val normalized = PageSlugNormalizer.normalize(trimmed)
+        val normalizedPattern = if (normalized.isEmpty()) pattern else LikePattern.contains(normalized)
+        val prefixPattern = LikePattern.prefix(trimmed)
+        val pages = try {
+            pageRepository.searchByTitle(pattern, normalizedPattern, prefixPattern, trimmed, limit)
+        } catch (e: Exception) {
+            log.warn("Title search failed for query '{}': {}", query, e.message)
+            return emptyList()
+        }
+        val filtered = if (tags.isEmpty()) pages else pages.filter { page ->
+            val pageTags = page.tags.map { it.name.lowercase() }.toSet()
+            tags.all { it in pageTags }
+        }
+        return chunksForPages(filtered, CandidateSource.TITLE, TITLE_MATCH_FLOOR)
     }
 
     private fun fetchVectorCandidates(query: String, vectorSearchLimit: Int, tags: List<String>): List<ChunkCandidate> {
@@ -149,7 +205,6 @@ class RagService(
             } else {
                 pageChunkRepository.findByVectorSimilarityWithTags(embeddingStr, tags, tags.size, vectorSearchLimit)
             }
-            // Batch-load pages to avoid N+1 queries
             val pageIds = rawResults.mapNotNull { row -> row.getOrNull(1) as? UUID }.distinct()
             val pagesMap = pageRepository.findAllById(pageIds).mapNotNull { page ->
                 page.id?.let { id -> id to page }
@@ -164,28 +219,54 @@ class RagService(
     private fun fetchFtsCandidates(query: String, limit: Int, tags: List<String>): List<ChunkCandidate> {
         val ftsPages = if (tags.isEmpty()) pageRepository.fullTextSearch(query, limit)
         else pageRepository.fullTextSearchWithTags(query, tags, tags.size, limit)
-        if (ftsPages.isEmpty()) return emptyList()
-        val pagesById = ftsPages.mapNotNull { page -> page.id?.let { id -> id to page } }.toMap()
+        return chunksForPages(ftsPages, CandidateSource.FTS, FTS_BASE_SCORE)
+    }
+
+    private fun chunksForPages(
+        pages: List<Page>,
+        source: CandidateSource,
+        baseScore: Double
+    ): List<ChunkCandidate> {
+        if (pages.isEmpty()) return emptyList()
+        val pagesById = pages.mapNotNull { page -> page.id?.let { id -> id to page } }.toMap()
         if (pagesById.isEmpty()) return emptyList()
-        // Один запрос вместо per-page findByPageIdOrderByChunkIndex; порядок (ранк страниц, chunkIndex) сохраняем.
         val chunksByPageId = pageChunkRepository.findByPageIdIn(pagesById.keys.toList())
             .groupBy { it.page.id }
-        val ftsChunks = pagesById.keys.flatMap { pageId ->
-            chunksByPageId[pageId].orEmpty().sortedBy { it.chunkIndex }
-        }
-        return ftsChunks.mapNotNull { chunk ->
-            val page = pagesById[chunk.page.id] ?: return@mapNotNull null
-            val pageId = page.id ?: return@mapNotNull null
-            val chunkId = chunk.id ?: return@mapNotNull null
-            ChunkCandidate(
-                chunkId = chunkId,
-                pageId = pageId,
-                chunkText = chunk.chunkText,
-                sectionHeading = chunk.sectionHeading,
-                pageTitle = page.title,
-                pageSlug = page.slug,
-                score = 0.5
-            )
+        return pagesById.keys.flatMap { pageId ->
+            val page = pagesById[pageId] ?: return@flatMap emptyList()
+            val pageChunks = chunksByPageId[pageId].orEmpty().sortedBy { it.chunkIndex }.take(CHUNKS_PER_PAGE)
+            if (pageChunks.isEmpty()) {
+                // Страница ещё без чанков (не проиндексирована) — синтетический кандидат по title.
+                val syntheticId = pageId // стабильный UUID страницы как chunkId-заглушка недопустим для distinct с реальными;
+                // используем name-based UUID от pageId+source
+                val synthChunkId = UUID.nameUUIDFromBytes("title:$pageId".toByteArray())
+                listOf(
+                    ChunkCandidate(
+                        chunkId = synthChunkId,
+                        pageId = pageId,
+                        chunkText = page.title,
+                        sectionHeading = null,
+                        pageTitle = page.title,
+                        pageSlug = page.slug,
+                        score = baseScore,
+                        source = source
+                    )
+                )
+            } else {
+                pageChunks.mapNotNull { chunk ->
+                    val chunkId = chunk.id ?: return@mapNotNull null
+                    ChunkCandidate(
+                        chunkId = chunkId,
+                        pageId = pageId,
+                        chunkText = chunk.chunkText,
+                        sectionHeading = chunk.sectionHeading,
+                        pageTitle = page.title,
+                        pageSlug = page.slug,
+                        score = baseScore,
+                        source = source
+                    )
+                }
+            }
         }
     }
 
@@ -194,31 +275,14 @@ class RagService(
         return try {
             val hitPageSlugs = seedCandidates.map { it.pageSlug }.distinct()
             val neighborSlugs = mutableSetOf<String>()
-            for (slug in hitPageSlugs.take(5)) { // expand top-5 hit pages
+            for (slug in hitPageSlugs.take(5)) {
                 neighborSlugs.addAll(graphService.getNeighborSlugs(slug, 1))
             }
-            neighborSlugs.removeAll(hitPageSlugs.toSet()) // don't re-add pages already in results
+            neighborSlugs.removeAll(hitPageSlugs.toSet())
             if (neighborSlugs.isEmpty()) return emptyList()
 
             val neighborPages = pageRepository.findAllBySlugIn(neighborSlugs.toList())
-            val pagesById = neighborPages.mapNotNull { page -> page.id?.let { id -> id to page } }.toMap()
-            if (pagesById.isEmpty()) return emptyList()
-
-            val neighborChunks = pageChunkRepository.findByPageIdIn(pagesById.keys.toList())
-            neighborChunks.mapNotNull { chunk ->
-                val page = pagesById[chunk.page.id] ?: return@mapNotNull null
-                val pageId = page.id ?: return@mapNotNull null
-                val chunkId = chunk.id ?: return@mapNotNull null
-                ChunkCandidate(
-                    chunkId = chunkId,
-                    pageId = pageId,
-                    chunkText = chunk.chunkText,
-                    sectionHeading = chunk.sectionHeading,
-                    pageTitle = page.title,
-                    pageSlug = page.slug,
-                    score = 0.3 // lower base score for graph-expanded results
-                )
-            }
+            chunksForPages(neighborPages, CandidateSource.GRAPH, GRAPH_BASE_SCORE)
         } catch (e: Exception) {
             log.warn("Graph expansion failed: {}", e.message)
             emptyList()
@@ -229,7 +293,10 @@ class RagService(
         if (candidates.isEmpty()) return emptyList()
         val fallback = candidates.map { it.score }
         return try {
-            val scores = reranker.score(query, candidates.map { it.chunkText })
+            val documents = candidates.map { c ->
+                RagDocumentText.forIndexOrRerank(c.pageTitle, c.sectionHeading, c.chunkText)
+            }
+            val scores = reranker.score(query, documents)
             if (scores.size != candidates.size) {
                 log.warn(
                     "Reranker size mismatch for query '{}': candidates={}, scores={}, fallback=base-score",
@@ -257,8 +324,11 @@ class RagService(
             val sectionHeading = row[4] as? String
             val score = (row[5] as Number).toDouble()
             val page = pagesMap[pageId]?.takeIf { it.deletedAt == null } ?: return null
-            ChunkCandidate(chunkId = chunkId, pageId = pageId, chunkText = chunkText,
-                sectionHeading = sectionHeading, pageTitle = page.title, pageSlug = page.slug, score = score)
+            ChunkCandidate(
+                chunkId = chunkId, pageId = pageId, chunkText = chunkText,
+                sectionHeading = sectionHeading, pageTitle = page.title, pageSlug = page.slug,
+                score = score, source = CandidateSource.VECTOR
+            )
         } catch (e: Exception) {
             log.error("Failed to parse vector search row: ${e.message}")
             null
@@ -276,7 +346,7 @@ class RagService(
                     log.error(
                         "Failed to generate embeddings for page '{}' after {} attempts: {}",
                         pageSlug,
-                        attempt,
+                        attempts,
                         e.message
                     )
                     return null

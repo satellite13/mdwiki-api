@@ -48,7 +48,7 @@ class RagServiceTest {
                 PageChunk(id = UUID.randomUUID(), page = chunk.page, chunkIndex = chunk.chunkIndex, chunkText = chunk.chunkText, sectionHeading = chunk.sectionHeading)
             }
         }
-        whenever(embeddingProvider.embed(listOf("Content"))).thenReturn(listOf(floatArrayOf(0.1f, 0.2f, 0.3f)))
+        whenever(embeddingProvider.embed(listOf("Test\nContent"))).thenReturn(listOf(floatArrayOf(0.1f, 0.2f, 0.3f)))
 
         ragService.indexPage(page)
 
@@ -85,14 +85,14 @@ class RagServiceTest {
         whenever(pageChunkRepository.saveAll(any<List<PageChunk>>())).thenReturn(
             listOf(PageChunk(id = savedChunkId, page = page, chunkIndex = 0, chunkText = "Body", sectionHeading = null))
         )
-        whenever(embeddingProvider.embed(listOf("Body")))
+        whenever(embeddingProvider.embed(listOf("Retry Success\nBody")))
             .thenThrow(RuntimeException("transient-1"))
             .thenThrow(RuntimeException("transient-2"))
             .thenReturn(listOf(floatArrayOf(0.9f, 0.1f)))
 
         ragService.indexPage(page)
 
-        verify(embeddingProvider, times(3)).embed(listOf("Body"))
+        verify(embeddingProvider, times(3)).embed(listOf("Retry Success\nBody"))
         verify(pageChunkRepository).updateEmbedding(eq(savedChunkId), anyString())
     }
 
@@ -106,11 +106,11 @@ class RagServiceTest {
         whenever(pageChunkRepository.saveAll(any<List<PageChunk>>())).thenReturn(
             listOf(PageChunk(id = UUID.randomUUID(), page = page, chunkIndex = 0, chunkText = "Body", sectionHeading = null))
         )
-        whenever(embeddingProvider.embed(listOf("Body"))).thenThrow(RuntimeException("always-fail"))
+        whenever(embeddingProvider.embed(listOf("Retry Fail\nBody"))).thenThrow(RuntimeException("always-fail"))
 
         assertThrows<IllegalStateException> { ragService.indexPage(page) }
 
-        verify(embeddingProvider, times(3)).embed(listOf("Body"))
+        verify(embeddingProvider, times(3)).embed(listOf("Retry Fail\nBody"))
         verify(pageChunkRepository, never()).updateEmbedding(any(), any())
     }
 
@@ -125,8 +125,9 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
         whenever(pageRepository.fullTextSearch(eq("query"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("query"), any())).thenReturn(emptyList())
         whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
-        whenever(reranker.score("query", listOf("Chunk text"))).thenThrow(RuntimeException("reranker down"))
+        whenever(reranker.score(eq("query"), any())).thenThrow(RuntimeException("reranker down"))
 
         val results = ragService.search("query", topK = 5)
 
@@ -147,6 +148,7 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(deleted))
         whenever(pageRepository.fullTextSearch(eq("secret"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("secret"), any())).thenReturn(emptyList())
 
         assertTrue(ragService.search("secret", 5).isEmpty())
     }
@@ -162,8 +164,9 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
         whenever(pageRepository.fullTextSearch(eq("query"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("query"), any())).thenReturn(emptyList())
         whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
-        whenever(reranker.score("query", listOf("Another chunk"))).thenReturn(emptyList())
+        whenever(reranker.score(eq("query"), any())).thenReturn(emptyList())
 
         val results = ragService.search("query", topK = 5)
 
@@ -183,8 +186,9 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
         whenever(pageRepository.fullTextSearch(eq("graph-test"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("graph-test"), any())).thenReturn(emptyList())
         whenever(graphService.getNeighborSlugs(any(), any())).thenThrow(RuntimeException("graph unavailable"))
-        whenever(reranker.score("graph-test", listOf("Base chunk"))).thenReturn(listOf(0.42f))
+        whenever(reranker.score(eq("graph-test"), any())).thenReturn(listOf(0.42f))
 
         val results = ragService.search("graph-test", topK = 5)
 
@@ -214,8 +218,9 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
         whenever(pageRepository.fullTextSearch(eq("query"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("query"), any())).thenReturn(emptyList())
         whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
-        whenever(reranker.score("query", listOf("Good chunk"))).thenReturn(listOf(0.7f))
+        whenever(reranker.score(eq("query"), any())).thenReturn(listOf(0.7f))
 
         val results = ragService.search("query", topK = 5)
 
@@ -235,12 +240,118 @@ class RagServiceTest {
         )
         whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
         whenever(pageRepository.fullTextSearch(eq("query"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("query"), any())).thenReturn(emptyList())
         whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
-        whenever(reranker.score("query", listOf("Chunk finite"))).thenReturn(listOf(Float.NaN))
+        whenever(reranker.score(eq("query"), any())).thenReturn(listOf(Float.NaN))
 
         val results = ragService.search("query", topK = 5)
 
         assertEquals(1, results.size)
         assertEquals(0.55, results.first().score, 0.0001)
+    }
+
+    @Test
+    fun `search ranks title match above unrelated vector noise even when reranker prefers noise`() {
+        val noisePageId = UUID.randomUUID()
+        val titlePageId = UUID.randomUUID()
+        val noiseChunkId = UUID.randomUUID()
+        val titleChunkId = UUID.randomUUID()
+        val noisePage = Page(id = noisePageId, slug = "debate", title = "Debate", contentMd = "verification")
+        val titlePage = Page(
+            id = titlePageId,
+            slug = "telezhka-afiny-bom",
+            title = "Тележка Афины — список комплектующих (BOM)",
+            contentMd = "Винт M6×20 — 12 шт."
+        )
+        val titleChunk = PageChunk(
+            id = titleChunkId,
+            page = titlePage,
+            chunkIndex = 0,
+            chunkText = "Винт M6×20 — 12 шт.",
+            sectionHeading = "Крепёж"
+        )
+
+        whenever(embeddingProvider.embed("Тележка Афины")).thenReturn(floatArrayOf(0.1f, 0.9f))
+        whenever(pageChunkRepository.findByVectorSimilarity(any(), any())).thenReturn(
+            listOf(
+                arrayOf(
+                    noiseChunkId as Any, noisePageId as Any, 0 as Any,
+                    "верификация снижает галлюцинации" as Any, "Зачем" as Any, 0.99 as Any
+                )
+            )
+        )
+        whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(noisePage))
+        whenever(pageRepository.fullTextSearch(eq("Тележка Афины"), any())).thenReturn(listOf(titlePage))
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("Тележка Афины"), any())).thenReturn(listOf(titlePage))
+        whenever(pageChunkRepository.findByPageIdIn(any())).thenReturn(listOf(titleChunk))
+        whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
+        // Reranker wrongly prefers noise body over BOM parts — title boost must still win.
+        whenever(reranker.score(eq("Тележка Афины"), any())).thenAnswer { inv ->
+            val docs = inv.getArgument<List<String>>(1)
+            docs.map { doc ->
+                when {
+                    doc.contains("верификация", ignoreCase = true) -> 0.99f
+                    doc.contains("Тележка Афины") -> 0.2f
+                    else -> 0.1f
+                }
+            }
+        }
+
+        val results = ragService.search("Тележка Афины", topK = 5)
+
+        assertTrue(results.isNotEmpty())
+        assertEquals("telezhka-afiny-bom", results.first().pageSlug)
+        assertTrue(results.first().score >= 0.9, "title match must keep a high combined score")
+    }
+
+    @Test
+    fun `reranker receives title-prefixed documents`() {
+        val pageId = UUID.randomUUID()
+        val chunkId = UUID.randomUUID()
+        val page = Page(id = pageId, slug = "hi3d", title = "Hi3D — generator", contentMd = "Body")
+        whenever(embeddingProvider.embed("Hi3D")).thenReturn(floatArrayOf(0.2f, 0.8f))
+        whenever(pageChunkRepository.findByVectorSimilarity(any(), any())).thenReturn(
+            listOf(arrayOf(chunkId as Any, pageId as Any, 0 as Any, "SaaS 3D" as Any, "Что это" as Any, 0.8 as Any))
+        )
+        whenever(pageRepository.findAllById(any<Iterable<UUID>>())).thenReturn(listOf(page))
+        whenever(pageRepository.fullTextSearch(eq("Hi3D"), any())).thenReturn(emptyList())
+        whenever(pageRepository.searchByTitle(any(), any(), any(), eq("Hi3D"), any())).thenReturn(emptyList())
+        whenever(graphService.getNeighborSlugs(any(), any())).thenReturn(emptySet())
+        whenever(reranker.score(eq("Hi3D"), any())).thenReturn(listOf(0.7f))
+
+        ragService.search("Hi3D", topK = 5)
+
+        verify(reranker).score(
+            eq("Hi3D"),
+            eq(listOf("Hi3D — generator\nЧто это\nSaaS 3D"))
+        )
+    }
+
+    @Test
+    fun `indexPage embeds title-prefixed chunk text`() {
+        val pageId = UUID.randomUUID()
+        val page = Page(id = pageId, slug = "bom", title = "Тележка Афины BOM", contentMd = "Винт")
+        whenever(chunkingService.chunk("Винт")).thenReturn(
+            listOf(ChunkingService.Chunk(0, "Винт", "Крепёж"))
+        )
+        whenever(pageChunkRepository.saveAll(any<List<PageChunk>>())).thenAnswer {
+            @Suppress("UNCHECKED_CAST")
+            val chunks = it.arguments[0] as List<PageChunk>
+            chunks.map { chunk ->
+                PageChunk(
+                    id = UUID.randomUUID(),
+                    page = chunk.page,
+                    chunkIndex = chunk.chunkIndex,
+                    chunkText = chunk.chunkText,
+                    sectionHeading = chunk.sectionHeading
+                )
+            }
+        }
+        whenever(embeddingProvider.embed(listOf("Тележка Афины BOM\nКрепёж\nВинт")))
+            .thenReturn(listOf(floatArrayOf(0.1f, 0.2f)))
+
+        ragService.indexPage(page)
+
+        verify(embeddingProvider).embed(listOf("Тележка Афины BOM\nКрепёж\nВинт"))
     }
 }
