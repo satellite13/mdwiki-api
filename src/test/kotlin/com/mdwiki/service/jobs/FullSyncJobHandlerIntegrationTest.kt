@@ -4,8 +4,10 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.model.Folder
 import com.mdwiki.model.Page
 import com.mdwiki.rag.EmbeddingProvider
+import com.mdwiki.repository.FolderRepository
 import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
 import com.mdwiki.repository.PageRepository
@@ -82,6 +84,7 @@ class FullSyncJobHandlerIntegrationTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var pages: PageRepository
+    @Autowired lateinit var folders: FolderRepository
     @Autowired lateinit var syncService: SyncService
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
@@ -443,6 +446,60 @@ class FullSyncJobHandlerIntegrationTest {
         assertThat(syncService.reconcileFromDisk().removed).isZero()
         assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
         assertThat(pages.findBySlug("$prefix-daily")).isNotNull()
+    }
+
+    @Test
+    fun `pages whose files live under ANOTHER content dir are never orphans - job, fullSync and reconcile leave pages and folders alone`() {
+        // Другой контекст того же Postgres'а (общая тестовая БД): абсолютные filePath под ЧУЖИМ корнем —
+        // обычная страница в чужой папке, PKM-путь `.pkm/…` чужого корня (isPkmPath считает от своего
+        // корня → не PKM) и DB-only строка (окно между commit и after-commit write). Скан видит только
+        // свой корень, поэтому «нет в скане» для них — не орфанальность: до гварда по content dir
+        // fullSync/reconcile hard-делили их, а reconcile подрезал чужую папку (флейк
+        // PkmUserDeletionIntegrationTest).
+        prefix = "fs-${UUID.randomUUID()}"
+        val foreignRoot = Files.createTempDirectory("mdwiki-foreign-content-")
+        try {
+            val foreignShared = foreignRoot.resolve("$prefix-shared.md").toFile().apply { writeText("# Shared\nbody") }
+            val foreignPkm = foreignRoot.resolve(".pkm").resolve(UUID.randomUUID().toString()).resolve("inbox").resolve("$prefix-capture.md")
+            Files.createDirectories(foreignPkm.parent)
+            Files.writeString(foreignPkm, "# Capture\nbody")
+            val foreignFolder = folders.saveAndFlush(Folder(name = "fs-foreign-${UUID.randomUUID()}"))
+            pages.saveAndFlush(newOrphan("shared").apply { filePath = foreignShared.absolutePath; folder = foreignFolder })
+            pages.saveAndFlush(newOrphan("capture").apply { filePath = foreignPkm.toString() })
+            pages.saveAndFlush(newOrphan("pending").apply { filePath = foreignRoot.resolve("$prefix-pending.md").toString() })
+            newOrphan("gone")
+            write("a", "# A\nbody")
+            val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
+
+            runner.processDueNow()
+
+            val done = jobs.findById(job.id!!).orElseThrow()
+            assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
+            // total = 1 файл + 1 настоящий орфан + 1 финализация: чужие страницы в множество орфанов не входят
+            assertThat(done.progressTotal).isEqualTo(3)
+            assertThat(done.progressDone).isEqualTo(3)
+            assertThat(done.lastCursor).isEqualTo("removals:$prefix-gone")
+            assertThat(done.result?.path("removed")?.asInt()).isEqualTo(1)
+            assertThat(pages.findBySlug("$prefix-gone")).isNull()
+            assertThat(pages.findBySlug("$prefix-shared")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-pending")).isNotNull()
+            verify(engine, never()).removeMissingPage(
+                argThat<Page> { slug == "$prefix-shared" || slug == "$prefix-capture" || slug == "$prefix-pending" }
+            )
+
+            // монолитный fullSync (POST /api/sync) и reconcile (watcher) — то же правило; папку чужого
+            // контекста reconcile не подрезает (её каталога под нашим корнем нет по определению)
+            assertThat(syncService.fullSync().removed).isZero()
+            assertThat(syncService.reconcileFromDisk().removed).isZero()
+            assertThat(pages.findBySlug("$prefix-shared")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-pending")).isNotNull()
+            assertThat(folderNameOf("$prefix-shared")).isEqualTo(foreignFolder.name)
+            assertThat(folders.findById(foreignFolder.id!!)).isPresent
+        } finally {
+            foreignRoot.toFile().deleteRecursively()
+        }
     }
 
     @Test

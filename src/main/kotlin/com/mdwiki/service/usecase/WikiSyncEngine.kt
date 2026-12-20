@@ -73,7 +73,7 @@ class WikiSyncEngine(
         }
 
         for ((slug, page) in existingBySlug) {
-            if (slug !in filesBySlug && !isPkmPage(page) && removeMissingPage(page)) removed++
+            if (slug !in filesBySlug && isOrphanCandidate(page.filePath) && removeMissingPage(page)) removed++
         }
 
         if (removed > 0) {
@@ -115,8 +115,8 @@ class WikiSyncEngine(
      * full-sync job сравнивает slug.
      *
      * Орфаны относительно этого снимка считаются через [findOrphanSlugs] (монолитный [fullSync] —
-     * тем же правилом [isPkmPage]): страницы из `.pkm`-поддерева скан не видит by design, поэтому
-     * «нет в снимке» для них — не орфанальность.
+     * тем же правилом [isOrphanCandidate]): страницы из `.pkm`-поддерева и из другого content dir
+     * скан не видит by design, поэтому «нет в снимке» для них — не орфанальность.
      *
      * `null` — корень контента отсутствовал (только что создан): sync ничего не делает — в частности,
      * не считает все страницы «орфанами» (как монолитный [fullSync]).
@@ -158,9 +158,20 @@ class WikiSyncEngine(
      */
     fun findOrphanSlugs(files: Map<String, File>): List<String> =
         pageRepository.findAllActiveRefs()
-            .filter { it.getSlug() !in files && !isPkmPage(it.getFilePath()) }
+            .filter { it.getSlug() !in files && isOrphanCandidate(it.getFilePath()) }
             .map { it.getSlug() }
             .sorted()
+
+    /**
+     * Кандидат в орфаны для скана ЭТОГО content dir: не PKM-страница ([isPkmPage]) и файл страницы
+     * скан мог увидеть ([WikiFileService.isUnderContentRoot]). Оба предиката считаются от ТЕКУЩЕГО
+     * корня: путь чужого content dir (другой контекст того же Postgres'а — общая тестовая БД) не
+     * признаётся ни PKM, ни своим, и до гварда «нет в скане» hard-делило такие страницы — в том числе
+     * чужие `.pkm/…` (флейк PkmUserDeletionIntegrationTest). Путь вне корня скан не увидит by
+     * construction. Те же два guard'а — в [removeMissingPage]; менять вместе.
+     */
+    fun isOrphanCandidate(filePath: String?): Boolean =
+        !isPkmPage(filePath) && wikiFileService.isUnderContentRoot(filePath)
 
     /**
      * PKM-страница: файл лежит под `<contentDir>/.pkm/<ownerId>/…` ([WikiFileService.isPkmPath]).
@@ -178,7 +189,9 @@ class WikiSyncEngine(
      * Hard-delete активной страницы, чей `.md` исчез с диска (шаг удаления full sync).
      * `false` — пропуск: soft-deleted страницы sync не трогает (их файлы в корзине `.trash`,
      * очистка корзины — ручное действие, hard delete через API); PKM-страницы ([isPkmPage]) скан
-     * не видит by design — удалению по отсутствию в скане они не подлежат никогда; либо по slug/пути
+     * не видит by design — удалению по отсутствию в скане они не подлежат никогда; страница, чей файл
+     * лежит под другим content dir ([WikiFileService.isUnderContentRoot]), — тоже: этот скан его не
+     * видит, и «нет в скане» ничего не говорит о файле (см. [isOrphanCandidate]); либо по slug/пути
      * ещё висит отложенный after-commit markdown write (create/update пишут файл после commit; concurrent
      * reconcile не должен удалить строку в этом окне: строка в БД есть, файла ещё нет).
      */
@@ -187,6 +200,10 @@ class WikiSyncEngine(
         if (page.deletedAt != null) return false
         if (isPkmPage(page)) {
             log.info("Sync: skip remove for '{}'; PKM page lives under .pkm outside the scan", slug)
+            return false
+        }
+        if (!wikiFileService.isUnderContentRoot(page.filePath)) {
+            log.info("Sync: skip remove for '{}'; page file lives under another content dir, outside this scan", slug)
             return false
         }
         if (wikiFileService.hasPendingDiskWrite(slug) || wikiFileService.hasPendingDiskWritePath(page.filePath)) {

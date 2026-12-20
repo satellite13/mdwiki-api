@@ -207,6 +207,14 @@ class SyncService(
         reconcileScheduler.shutdown()
     }
 
+    /**
+     * Подрезает папки, чьих каталогов нет под ТЕКУЩИМ content dir (страницы отвязываются, строки
+     * удаляются; сначала глубокие — FK `folders.parent_id` без cascade). Не наши — не трогаем:
+     * owner-scoped папки (PKM: каталог `.pkm/<owner>/…`) и папки, в которых лежат страницы с файлом
+     * вне текущего корня ([WikiFileService.isUnderContentRoot]) — это дерево другого контекста того же
+     * Postgres'а, и «каталога нет под нашим корнем» о нём ничего не говорит (до скоупинга reconcile
+     * подрезал его — вторая половина флейка PkmUserDeletionIntegrationTest).
+     */
     private fun pruneMissingFolders(): Int {
         val root = File(wikiProperties.contentDir).canonicalFile
         if (!root.exists()) return 0
@@ -223,13 +231,17 @@ class SyncService(
         }
 
         val missing = allFolders
-            .filter { it.id != null && !resolveFolderDirectoryOnDisk(it, root).exists() }
+            .filter { it.id != null && it.owner == null && !resolveFolderDirectoryOnDisk(it, root).exists() }
             .sortedByDescending { depth(it) }
 
         var pruned = 0
         for (folder in missing) {
             if (!resolveFolderDirectoryOnDisk(folder, root).exists()) {
                 val pages = pageRepository.findByFolderId(folder.id!!)
+                if (pages.any { !wikiFileService.isUnderContentRoot(it.filePath) }) {
+                    log.info("Sync: skip prune folder '{}'; its pages live under another content dir", folder.name)
+                    continue
+                }
                 for (p in pages) {
                     p.folder = null
                 }
