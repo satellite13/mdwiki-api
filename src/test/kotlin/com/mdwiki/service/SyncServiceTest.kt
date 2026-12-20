@@ -63,7 +63,9 @@ class SyncServiceTest {
         whenever(platformTransactionManager.getTransaction(any())).thenReturn(mock<TransactionStatus>())
         doNothing().whenever(platformTransactionManager).commit(any())
         doNothing().whenever(platformTransactionManager).rollback(any())
-        wikiFileService = WikiFileService(props, fileWatcherService, folderRepository)
+        // spy без заглушек = настоящий сервис: тесты шага удаления проверяют, что дешёвые guard'ы
+        // отменяют полный Files.walk (findMarkdownFileForSlug) корня контента
+        wikiFileService = spy(WikiFileService(props, fileWatcherService, folderRepository))
         val wikiSyncEngine = WikiSyncEngine(
             pageRepository,
             pageMetadataService,
@@ -179,6 +181,20 @@ class SyncServiceTest {
         val result = syncService.fullSync()
 
         assertEquals(0, result.added)
+    }
+
+    @Test
+    fun `fullSync ignores a bare dot-md file - empty slug is a suspicious filesystem slug`() {
+        // Файл ровно «.md» → nameWithoutExtension = "": пустой slug не берётся в работу (иначе курсор
+        // full-sync job «files:» с ним не парсится на resume)
+        File(tempDir.toFile(), ".md").writeText("# No slug\nx")
+        mockPagedFindAll(emptyList())
+        whenever(pageRepository.save(any<Page>())).thenAnswer { it.arguments[0] }
+
+        val result = syncService.fullSync()
+
+        assertEquals(0, result.added)
+        verify(pageRepository, never()).save(argThat<Page> { slug == "" })
     }
 
     @Test
@@ -300,15 +316,50 @@ class SyncServiceTest {
 
     @Test
     fun `removeMissingPageStep skips when the markdown file is back on disk`() {
-        // Между сканом job'а и шагом файл вернулся (watcher его уже применил): guard watcher-пути
+        // Между сканом job'а и шагом файл вернулся (watcher его уже применил): guard watcher-пути.
+        // filePath страницы — другой путь, отложенной записи нет → дешёвые guard'ы не сработали,
+        // файл находит только полный walk корня
         File(tempDir.toFile(), "returned.md").writeText("# Returned\nbody")
         val page = Page(id = UUID.randomUUID(), slug = "returned", title = "Returned")
         whenever(pageRepository.findBySlug("returned")).thenReturn(page)
 
         assertFalse(syncService.removeMissingPageStep("returned"))
 
+        verify(wikiFileService).findMarkdownFileForSlug("returned")
         verify(pageRepository, never()).delete(any<Page>())
         verify(pageMetadataService, never()).deleteSourceLinks(any())
+    }
+
+    @Test
+    fun `removeMissingPageStep skips before walking when the file is back on the page's own path`() {
+        // Дешёвый guard вместо полного Files.walk корня (O(K×N) на K орфанов под wikiSyncLock):
+        // файл вернулся на тот же Page.filePath — stat одного пути
+        val file = File(tempDir.toFile(), "returned.md").apply { writeText("# Returned\nbody") }
+        val page = Page(id = UUID.randomUUID(), slug = "returned", title = "Returned")
+        page.filePath = file.absolutePath
+        whenever(pageRepository.findBySlug("returned")).thenReturn(page)
+
+        assertFalse(syncService.removeMissingPageStep("returned"))
+
+        verify(wikiFileService, never()).findMarkdownFileForSlug(any<String>())
+        verify(pageRepository, never()).delete(any<Page>())
+        verify(pageMetadataService, never()).deleteSourceLinks(any())
+    }
+
+    @Test
+    fun `removeMissingPageStep skips before walking while an after-commit markdown write is pending`() {
+        // Строка в БД есть, файла ещё нет (create/update пишут markdown после commit): guard без walk
+        val page = Page(id = UUID.randomUUID(), slug = "pending-write", title = "Pending")
+        page.filePath = tempDir.resolve("pending-write.md").toString()
+        whenever(pageRepository.findBySlug("pending-write")).thenReturn(page)
+
+        val removed = wikiFileService.withPendingDiskWrite(page.filePath!!) {
+            syncService.removeMissingPageStep("pending-write")
+        }
+
+        assertFalse(removed)
+        verify(wikiFileService, never()).findMarkdownFileForSlug(any<String>())
+        verify(pageRepository, never()).delete(any<Page>())
     }
 
     @Test

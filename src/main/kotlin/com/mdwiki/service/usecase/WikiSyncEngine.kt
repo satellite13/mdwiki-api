@@ -330,8 +330,12 @@ class WikiSyncEngine(
         return (System.nanoTime() - startedAtNanos) / 1_000_000
     }
 
+    /**
+     * Slug с диска, который sync не берёт в работу: содержит `?` или U+FFFD (битая кодировка имени) либо
+     * пустой — файл ровно «.md» (`nameWithoutExtension` = ""), для которого курсор job «files:» не парсится.
+     */
     private fun isSuspiciousFilesystemSlug(slug: String): Boolean {
-        return slug.contains('?') || slug.contains(REPLACEMENT_CHAR)
+        return slug.isEmpty() || slug.contains('?') || slug.contains(REPLACEMENT_CHAR)
     }
 
     /**

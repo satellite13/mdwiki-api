@@ -105,11 +105,28 @@ class SyncService(
      * Страница перечитывается по slug внутри транзакции шага. Дополнительно к guard'ам
      * [WikiSyncEngine.removeMissingPage] — guard watcher-пути ([removePage]): между сканом диска
      * и этим шагом файл мог вернуться на диск (watcher уже успел его применить) — тогда не удаляем.
+     *
+     * Проверки — от дешёвых к дорогой: шаг выполняется под `wikiSyncLock` + advisory-локом в tx на
+     * КАЖДОГО орфана, а [WikiFileService.findMarkdownFileForSlug] — полный `Files.walk` корня контента,
+     * т.е. O(K×N) на K орфанов. Поэтому walk — последним: сначала (1) отложенный after-commit markdown
+     * write по slug/пути (строка в БД есть, файла ещё нет — [WikiSyncEngine.removeMissingPage] пропустил
+     * бы удаление и после walk) и (2) `stat` собственного [com.mdwiki.model.Page.filePath] — файл вернулся на тот же путь;
+     * walk — только если обе не сработали (файл мог вернуться по другому пути). Остаточное окно TOCTOU
+     * (файл появился по другому пути после walk, но до delete) закрывает watcher: ENTRY_CREATE →
+     * [syncSingleFile] upsert'нет страницу заново.
      */
     @Transactional
     fun removeMissingPageStep(slug: String): Boolean = synchronized(wikiSyncLock) {
         MultiPageMutationLock.acquire(pageRepository)
         val page = pageRepository.findBySlug(slug) ?: return false
+        if (wikiFileService.hasPendingDiskWrite(slug) || wikiFileService.hasPendingDiskWritePath(page.filePath)) {
+            log.info("Sync job: skip remove for '{}'; markdown write still pending", slug)
+            return false
+        }
+        if (page.filePath?.let { File(it).isFile } == true) {
+            log.info("Sync job: skip remove for '{}'; markdown file is back on its own path", slug)
+            return false
+        }
         if (wikiFileService.findMarkdownFileForSlug(slug) != null) {
             log.info("Sync job: skip remove for '{}'; markdown file is back on disk", slug)
             return false

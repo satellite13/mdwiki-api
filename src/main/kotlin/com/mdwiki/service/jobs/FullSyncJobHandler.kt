@@ -29,8 +29,13 @@ import org.springframework.stereotype.Component
  *   slug фазы. После recovery попытка продолжает с него: скан диска и орфаны пересчитываются, slug до
  *   курсора не обрабатываются (файл, появившийся там после прошлой попытки, подхватит watcher или
  *   следующий sync);
+ * - финализация на успехе — безусловная: чистка осиротевших тегов (счётчики attempt-скоупеды, удаления
+ *   прошлой попытки в `removed` не видны — теги, осиротевшие до краша, иначе остались бы) и
+ *   `tree-updated` + сброс folder cache (могут остаться устаревшими с прошлой попытки);
  * - per-item errors: упавший файл/удаление не прерывает sync — `appendError(slug, message)`, failed++,
  *   continue (в монолитном fullSync такой файл откатывал бы весь sync); падение финализации — FAILED;
+ *   message — только класс исключения + slug: message файловых исключений шага (NoSuchFileException и
+ *   т.п.) — абсолютный путь, а `per_item_errors` виден owner'у (контракт REINDEX_ALL);
  * - прогресс и result attempt-скоупеды (как у REINDEX_ALL): описывают текущую попытку; result —
  *   надмножество `SyncService.SyncResult`: `{total, added, updated, removed, attachmentsAdded, failed}`;
  * - params: любой JSON-объект (неизвестные поля игнорируются, forward compatibility), не объект → FAILED.
@@ -89,8 +94,7 @@ class FullSyncJobHandler(
                     }
                 } catch (e: Exception) {
                     counters.failed++
-                    // message — из движка (файл/БД), пользовательского ввода в интерполяции нет
-                    if (!handle.appendError(slug, e.message ?: e.javaClass.simpleName)) return
+                    if (!handle.appendError(slug, itemError(handle, slug, e))) return
                 }
             } else {
                 log.info("Full sync job {}: file '{}' vanished after the scan; skipped", handle.jobId, slug)
@@ -105,18 +109,31 @@ class FullSyncJobHandler(
                 if (syncService.removeMissingPageStep(slug)) counters.removed++
             } catch (e: Exception) {
                 counters.failed++
-                if (!handle.appendError(slug, e.message ?: e.javaClass.simpleName)) return
+                if (!handle.appendError(slug, itemError(handle, slug, e))) return
             }
             if (!stepDone(handle, counters, total, slug, Phase.REMOVALS)) return
         }
 
         // Фаза 3: финализация — осиротевшие теги, вложения с диска, tree-updated
         if (handle.checkCancelled()) return cancelled(counters)
-        val attachmentsAdded = syncService.finalizeFullSyncStep(cleanupOrphanedTags = counters.removed > 0)
+        // Оба действия безусловны (не по counters этой попытки): после crash-resume удалениям attempt 1
+        // соответствуют removed = 0 здесь, а осиротевшие теги и устаревший folder cache — остались бы.
+        // CleanupOrphanedTagsUseCase идемпотентен и дешёв (один SELECT по page_tags).
+        val attachmentsAdded = syncService.finalizeFullSyncStep(cleanupOrphanedTags = true)
         counters.done++
         if (!handle.progress(counters.done, total, currentItem = FINALIZE_ITEM, failed = counters.failed)) return
-        if (counters.pagesChanged || attachmentsAdded > 0) syncService.notifyFullSyncApplied()
+        syncService.notifyFullSyncApplied()
         handle.result = result(total, counters, attachmentsAdded)
+    }
+
+    /**
+     * Per-item сообщение без путей и ввода: у файловых исключений шага (NoSuchFileException,
+     * AccessDeniedException…) message — абсолютный путь файла, а `per_item_errors` виден owner'у
+     * (контракт REINDEX_ALL). Поэтому только класс исключения + slug; полная причина — в WARN-логе.
+     */
+    private fun itemError(handle: JobHandle, slug: String, e: Exception): String {
+        log.warn("Full sync job {}: item '{}' failed: {}", handle.jobId, slug, e.toString(), e)
+        return "${e.javaClass.simpleName} for '$slug'"
     }
 
     /** Элементы фазы с учётом курсора: пройденная фаза — пусто, не начатая — всё, текущая — после курсора. */

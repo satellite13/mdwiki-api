@@ -11,6 +11,8 @@ import com.mdwiki.repository.JobRepository
 import com.mdwiki.repository.PageRepository
 import com.mdwiki.service.FileWatcherService
 import com.mdwiki.service.JobService
+import com.mdwiki.service.PageMetadataService
+import com.mdwiki.service.TreeEventsService
 import com.mdwiki.service.usecase.WikiSyncEngine
 import com.mdwiki.util.PersistentInstant
 import org.assertj.core.api.Assertions.assertThat
@@ -45,7 +47,8 @@ import kotlin.concurrent.thread
 /**
  * [FullSyncJobHandler] против реальной БД и реального content dir (по образцу [ReindexAllJobHandlerIntegrationTest]):
  * happy path (файлы + орфан + вложение), отмена между файлами, resume по курсору после «падения»
- * воркера, per-item error и контракт params.
+ * воркера (фаза файлов, фаза удалений, после последнего удаления), per-item error, отсутствующий
+ * корень контента и контракт params.
  *
  * Контекст — со своим content dir ([DynamicPropertySource]); реальный watcher отключён
  * ([MockitoBean] FileWatcherService, как в Wave2PipelineIntegrationTest), иначе он реагирует на
@@ -55,9 +58,10 @@ import kotlin.concurrent.thread
  * [WikiSyncEngine] — spy без заглушек по умолчанию (ведёт себя как настоящий движок); заглушки на
  * `syncSingleFile` — детерминированные точки входа: latch на N-м файле для отмены (воркер замирает
  * внутри шага, пока cancel_requested не закоммичен — окно гарантировано, а не таймингом) и бросок
- * для per-item error. Пул расширен до 4: cancel-тест держит соединение воркера внутри шага, пока
- * тестовый поток коммитит отмену. Контекстный runner не стартует (глобально
- * `MDWIKI_JOBS_STARTUP_ENABLED=false`); каждый тест водит выделенный [JobRunner] через
+ * для per-item error. [PageMetadataService] и [TreeEventsService] — тоже spy без заглушек: verify
+ * безусловной финализации (cleanupOrphanedTags) и `tree-updated`. Пул расширен до 4: cancel-тест держит
+ * соединение воркера внутри шага, пока тестовый поток коммитит отмену. Контекстный runner не стартует
+ * (глобально `MDWIKI_JOBS_STARTUP_ENABLED=false`); каждый тест водит выделенный [JobRunner] через
  * processDueNow()/recovery().
  */
 @SpringBootTest(properties = ["spring.datasource.hikari.maximum-pool-size=4"])
@@ -83,6 +87,8 @@ class FullSyncJobHandlerIntegrationTest {
     @MockitoBean lateinit var embeddingProvider: EmbeddingProvider
     @MockitoBean lateinit var fileWatcherService: FileWatcherService
     @MockitoSpyBean lateinit var engine: WikiSyncEngine
+    @MockitoSpyBean lateinit var pageMetadataService: PageMetadataService
+    @MockitoSpyBean lateinit var treeEventsService: TreeEventsService
 
     /** Выделенный раннер теста: claim'ы только по явному вызову, фоновые поллеры не просыпаются. */
     private lateinit var runner: JobRunner
@@ -106,14 +112,16 @@ class FullSyncJobHandlerIntegrationTest {
 
     @AfterEach
     fun tearDown() {
-        // Файлы/папки теста — всё под content dir (сам корень остаётся); строки БД — как в setUp и
-        // по префиксу (FK pages.folder_id → folders без cascade: страницы — первыми)
+        // Файлы/папки теста — всё под content dir (сам корень остаётся; тест отсутствующего корня
+        // пересоздаёт его job'ом, но не полагается на это); строки БД — как в setUp и по префиксу
+        // (FK pages.folder_id → folders без cascade: страницы — первыми)
         jdbc.update("delete from links")
         jdbc.update("delete from pages")
         jdbc.update("delete from folders where name like 'fs-%'")
         jdbc.update("delete from attachments where stored_name like 'fs-%'")
+        jdbc.update("delete from tags where name like 'fs-%'")
         jdbc.update("delete from jobs")
-        Files.walk(contentDir).filter { it != contentDir }.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+        cleanContentDir()
     }
 
     @Test
@@ -278,16 +286,125 @@ class FullSyncJobHandlerIntegrationTest {
         assertThat(done.progressFailed).isEqualTo(1)
         assertThat(done.result?.path("added")?.asInt()).isEqualTo(1)
         assertThat(done.result?.path("failed")?.asInt()).isEqualTo(1)
-        // per-item errors: slug упавшего файла и сообщение без пользовательского ввода
+        // per-item errors: slug упавшего файла и сообщение без путей/ввода — только класс исключения
+        // (message файловых исключений шага — абсолютный путь, как у NoSuchFileException)
         val errors = done.perItemErrors
         assertThat(errors).hasSize(1)
         assertThat(errors.first().path("item").asText()).isEqualTo("$prefix-bad")
-        assertThat(errors.first().path("message").asText()).isEqualTo("boom")
-        // хороший файл — страница, упавший — нет; финализация прошла
+        assertThat(errors.first().path("message").asText()).isEqualTo("IllegalStateException for '$prefix-bad'")
+        // хороший файл — страница, упавший — нет; финализация прошла (чистка тегов — безусловно)
         assertThat(pages.findBySlug("$prefix-good")).isNotNull()
         assertThat(pages.findBySlug("$prefix-bad")).isNull()
         assertThat(Files.readString(good)).isEqualTo("# Good\nbody")
-        verify(engine).finalizeFullSync(false)
+        verify(engine).finalizeFullSync(true)
+    }
+
+    @Test
+    fun `resume in removals phase removes only orphans after the cursor and does not re-run the files phase`() {
+        // attempt 1: орфаны a, b обработаны — b удалён (курсор записан после его шага), «падение» воркера.
+        // В попытке 2 орфаны пересчитываются: a (до курсора) не переобрабатывается, удаляется только c
+        prefix = "fs-${UUID.randomUUID()}"
+        newOrphan("a")
+        newOrphan("c")
+        // файл, появившийся после краша: фаза files уже пройдена (курсор в removals) — эта попытка его
+        // не upsert'ит (задокументированное поведение: подхватит watcher или следующий sync)
+        write("late", "# Late\nbody")
+        val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
+        jdbc.update(
+            "update jobs set status = 'RUNNING', attempt = 1, started_at = now(), progress_total = 4, " +
+                "progress_done = 2, last_cursor = ?, lease_until = now() - interval '1 hour' where id = ?",
+            "removals:$prefix-b", job.id
+        )
+        assertThat(runner.recovery()).isEqualTo(1)
+
+        runner.processDueNow()
+
+        val resumed = jobs.findById(job.id!!).orElseThrow()
+        assertThat(resumed.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(resumed.attempt).isEqualTo(2)
+        assertThat(resumed.error).isNull()
+        // total = 1 файл (late) + 2 орфана (a, c) + 1 финализация; done = 1 удаление + 1 финализация
+        assertThat(resumed.progressTotal).isEqualTo(4)
+        assertThat(resumed.progressDone).isEqualTo(2)
+        assertThat(resumed.progressFailed).isEqualTo(0)
+        assertThat(resumed.lastCursor).isEqualTo("removals:$prefix-c")
+        assertThat(resumed.result?.path("total")?.asInt()).isEqualTo(4)
+        assertThat(resumed.result?.path("removed")?.asInt()).isEqualTo(1)
+        assertThat(resumed.result?.path("added")?.asInt()).isEqualTo(0)
+        assertThat(resumed.result?.path("failed")?.asInt()).isEqualTo(0)
+        // a — до курсора: остался; c — после курсора: удалён; b — удалён ещё в attempt 1
+        assertThat(pages.findBySlug("$prefix-a")).isNotNull()
+        assertThat(pages.findBySlug("$prefix-b")).isNull()
+        assertThat(pages.findBySlug("$prefix-c")).isNull()
+        // фаза files пройдена: late-файл не upsert'ится
+        verify(engine, never()).syncSingleFile(any(), any())
+        assertThat(pages.findBySlug("$prefix-late")).isNull()
+    }
+
+    @Test
+    fun `resume after the last removal still cleans orphaned tags and publishes tree-updated`() {
+        // attempt 1 удалил последний орфан и упал перед финализацией: в попытке 2 removed = 0, но тег,
+        // осиротевший удалением attempt 1, ещё в БД — финализация не должна зависеть от счётчиков попытки
+        prefix = "fs-${UUID.randomUUID()}"
+        jdbc.update("insert into tags(id, name) values (?, ?)", UUID.randomUUID(), "$prefix-orphan-tag")
+        val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
+        jdbc.update(
+            "update jobs set status = 'RUNNING', attempt = 1, started_at = now(), progress_total = 2, " +
+                "progress_done = 1, last_cursor = ?, lease_until = now() - interval '1 hour' where id = ?",
+            "removals:$prefix-gone", job.id
+        )
+        assertThat(runner.recovery()).isEqualTo(1)
+
+        runner.processDueNow()
+
+        val resumed = jobs.findById(job.id!!).orElseThrow()
+        assertThat(resumed.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(resumed.attempt).isEqualTo(2)
+        assertThat(resumed.error).isNull()
+        // обе фазы пройдены курсором: done = 1 финализация
+        assertThat(resumed.progressTotal).isEqualTo(1)
+        assertThat(resumed.progressDone).isEqualTo(1)
+        assertThat(resumed.result?.path("removed")?.asInt()).isEqualTo(0)
+        assertThat(resumed.result?.path("failed")?.asInt()).isEqualTo(0)
+        // чистка тегов — безусловно (не по removed этой попытки): осиротевший тег удалён
+        verify(engine).finalizeFullSync(true)
+        verify(pageMetadataService).cleanupOrphanedTags()
+        assertThat(jdbc.queryForObject("select count(*) from tags where name = ?", Long::class.java, "$prefix-orphan-tag"))
+            .isEqualTo(0)
+        // tree-updated публикуется на успехе всегда: folder cache мог остаться устаревшим с attempt 1
+        verify(treeEventsService).publishTreeUpdated()
+    }
+
+    @Test
+    fun `missing content root is recreated and the job does nothing - active pages are not treated as orphans`() {
+        // Корень контента отсутствует (только что создан / снесён): как монолитный fullSync — job без
+        // действий, в частности активные страницы не становятся орфанами; папка пересоздана сканом
+        prefix = "fs-${UUID.randomUUID()}"
+        newOrphan("live")
+        cleanContentDir()
+        Files.delete(contentDir)
+        assertThat(contentDir).doesNotExist()
+        val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
+
+        runner.processDueNow()
+
+        val done = jobs.findById(job.id!!).orElseThrow()
+        assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(done.attempt).isEqualTo(1)
+        assertThat(done.error).isNull()
+        assertThat(done.finishedAt).isNotNull()
+        assertThat(done.progressTotal).isEqualTo(0)
+        assertThat(done.progressDone).isEqualTo(0)
+        assertThat(done.lastCursor).isNull()
+        assertThat(done.result?.path("total")?.asInt()).isEqualTo(0)
+        assertThat(done.result?.path("removed")?.asInt()).isEqualTo(0)
+        assertThat(done.result?.path("failed")?.asInt()).isEqualTo(0)
+        // страница жива, корень пересоздан, ни одного шага sync не было
+        assertThat(pages.findBySlug("$prefix-live")).isNotNull()
+        assertThat(contentDir).isDirectory()
+        verify(engine, never()).syncSingleFile(any(), any())
+        verify(engine, never()).removeMissingPage(any())
+        verify(engine, never()).finalizeFullSync(any())
     }
 
     @Test
@@ -323,6 +440,17 @@ class FullSyncJobHandlerIntegrationTest {
     private fun write(name: String, body: String, folder: String? = null): Path {
         val dir = if (folder == null) contentDir else Files.createDirectories(contentDir.resolve(folder))
         return Files.writeString(dir.resolve("$prefix-$name.md"), body)
+    }
+
+    /** Активная страница без файла в content dir — орфан для full-sync job. */
+    private fun newOrphan(name: String): Page = pages.saveAndFlush(
+        Page(slug = "$prefix-$name", title = name, contentMd = "no file", filePath = "$prefix-$name.md")
+    )
+
+    /** Всё содержимое content dir (кроме самого корня, если он есть) — в порядке удаления. */
+    private fun cleanContentDir() {
+        if (!Files.exists(contentDir)) return
+        Files.walk(contentDir).filter { it != contentDir }.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
     }
 
     private fun folderNameOf(slug: String): String? =
