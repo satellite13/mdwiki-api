@@ -195,6 +195,7 @@ class JobRunner(
             val handle = JobHandle(
                 jobId = claimed.id,
                 attempt = claimed.attempt,
+                ownerUsername = claimed.ownerUsername,
                 params = mapper.readTree(claimed.paramsJson),
                 cursor = claimed.cursor,
                 service = service

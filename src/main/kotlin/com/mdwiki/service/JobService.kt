@@ -125,6 +125,21 @@ class JobService(
     fun updateCursor(id: UUID, attempt: Int, cursor: String): Boolean =
         claims.updateCursor(id, attempt, cursor.take(MAX_CURSOR_LENGTH), config.leaseSeconds)
 
+    /**
+     * Чекпоинт resumable-состояния, не помещающегося в короткий курсор (план импорта bundle:
+     * slug-маппинг, id папок, имена вложений): перезаписывает `jobs.params` целиком + heartbeat,
+     * fencing по [attempt]. `params` не входит в [JobResponse] — пользовательского контракта не ломает.
+     *
+     * Единственное исключение из «строго вне внешней tx»: handler может вызвать его ИЗНУТРИ tx шага
+     * (REQUIRED присоединяется), чтобы чекпоинт коммитился атомарно с данными шага — иначе краш между
+     * коммитом шага и чекпоинтом оставил бы данные без плана. Цена: UPDATE держит строку `jobs` до конца
+     * шага, и `requestCancel` (SELECT … FOR UPDATE) ждёт его завершения; поэтому так делают только для
+     * коротких шагов (папки + вложения bundle, объём ограничен `mdwiki.bundle.max-size`).
+     */
+    @Transactional
+    fun updateParams(id: UUID, attempt: Int, params: JsonNode): Boolean =
+        claims.updateParams(id, attempt, mapper.writeValueAsString(params), config.leaseSeconds)
+
     /** SELECT `cancel_requested` для кооперативной отмены; отсутствующий attempt (zombie) → true. */
     @Transactional(readOnly = true)
     fun isCancelRequested(id: UUID, attempt: Int): Boolean = claims.isCancelRequested(id, attempt)

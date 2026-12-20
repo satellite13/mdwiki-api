@@ -332,6 +332,7 @@ class JobServiceTest {
         // zombie (attempt 1) пишет — всё отклоняется
         assertThat(service.reportProgress(job.id!!, zombie, done = 9, total = 10, currentItem = "zombie.md")).isFalse()
         assertThat(service.updateCursor(job.id!!, zombie, "zombie-cursor")).isFalse()
+        assertThat(service.updateParams(job.id!!, zombie, mapper.createObjectNode().put("plan", "zombie"))).isFalse()
         assertThat(service.appendPerItemError(job.id!!, zombie, "z.md", "boom")).isFalse()
         assertThat(service.finish(job.id!!, zombie, JobStatus.SUCCEEDED, result = mapper.createObjectNode().put("done", 9)))
             .isFalse()
@@ -343,12 +344,15 @@ class JobServiceTest {
         assertThat(untouched.progressTotal).isEqualTo(10)
         assertThat(untouched.currentItem).isEqualTo("a.md")
         assertThat(untouched.lastCursor).isNull()
+        assertThat(untouched.params.has("plan")).isFalse()
         assertThat(untouched.perItemErrors).isEmpty()
         assertThat(untouched.result).isNull()
         assertThat(untouched.finishedAt).isNull()
 
-        // живой воркер продолжает и завершает
+        // живой воркер продолжает и завершает; чекпоинт params (план импорта) пишет только живой attempt
         assertThat(service.reportProgress(job.id!!, live, done = 2, total = 10)).isTrue()
+        assertThat(service.updateParams(job.id!!, live, mapper.createObjectNode().put("plan", "live"))).isTrue()
+        assertThat(jobs.findById(job.id!!).orElseThrow().params.path("plan").asText()).isEqualTo("live")
         assertThat(service.finish(job.id!!, live, JobStatus.SUCCEEDED)).isTrue()
         assertThat(jobs.findById(job.id!!).orElseThrow().status).isEqualTo(JobStatus.SUCCEEDED)
     }

@@ -8,6 +8,7 @@ import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.service.BundleService
 import com.mdwiki.service.JobService
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -26,6 +27,7 @@ import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 import org.springframework.security.authentication.TestingAuthenticationToken
 import org.springframework.security.core.context.SecurityContextHolder
+import java.nio.file.Path
 import java.time.Instant
 import java.util.UUID
 
@@ -46,8 +48,10 @@ import java.util.UUID
 class WikiJobToolsTest {
 
     private val jobService: JobService = mock()
+    private val bundleService: BundleService = mock()
     private val reindex = WikiReindexAllTool(jobService)
     private val syncFull = WikiSyncFullTool(jobService)
+    private val bundleImportAsync = WikiBundleImportAsyncTool(jobService, bundleService)
     private val statusTool = WikiJobStatusTool(jobService)
     private val waitTool = WikiJobWaitTool(jobService)
     private val cancelTool = WikiJobCancelTool(jobService)
@@ -193,6 +197,98 @@ class WikiJobToolsTest {
 
         assertThat(result).containsEntry("waited", false).containsEntry("status", "SUCCEEDED").containsEntry("type", "FULL_SYNC")
         assertThat(result["progress"]).isEqualTo(mapOf("total" to 5, "done" to 5, "failed" to 0))
+        verify(jobService, times(2)).get(eq(jobId), eq("alice"), eq(true))
+    }
+
+    // ---- wiki_bundle_import_async: ADMIN-гейт и wait-семантика как у wiki_sync_full, тип BUNDLE_IMPORT ----
+
+    @Test
+    fun `wiki_bundle_import_async validates the host path, creates BUNDLE_IMPORT job with resolved params and returns jobId`() {
+        val folderId = UUID.randomUUID()
+        val realPath = Path.of("/data/imports/book.zip")
+        // fail fast как у синхронного wiki_bundle_import: путь разрешается и проверяется (allowed-import-dirs) ДО создания задачи
+        whenever(bundleService.resolveHostBundlePath(Path.of("/imports/book.zip"))).thenReturn(realPath)
+        whenever(jobService.create(eq(JobType.BUNDLE_IMPORT), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.BUNDLE_IMPORT, ownerUsername = "alice"))
+
+        val result = bundleImportAsync.importBundleAsync(zipPath = "/imports/book.zip", targetFolderId = folderId.toString())
+
+        assertThat(result).containsEntry("jobId", jobId.toString()).containsEntry("status", "QUEUED")
+        // params: реальный путь (handler перепроверит его по allowed-import-dirs) + опц. targetFolderId
+        verify(jobService).create(
+            JobType.BUNDLE_IMPORT,
+            mapOf("zipPath" to realPath.toString(), "targetFolderId" to folderId.toString()),
+            "alice"
+        )
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `wiki_bundle_import_async without targetFolderId passes null folder through`() {
+        val realPath = Path.of("/data/imports/book.zip")
+        whenever(bundleService.resolveHostBundlePath(any())).thenReturn(realPath)
+        whenever(jobService.create(eq(JobType.BUNDLE_IMPORT), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.BUNDLE_IMPORT, ownerUsername = "alice"))
+
+        bundleImportAsync.importBundleAsync(zipPath = "/imports/book.zip", targetFolderId = null)
+
+        verify(jobService).create(JobType.BUNDLE_IMPORT, mapOf("zipPath" to realPath.toString(), "targetFolderId" to null), "alice")
+    }
+
+    @Test
+    fun `wiki_bundle_import_async for non-admin is an MCP error and never touches the path or creates a job`() {
+        SecurityContextHolder.getContext().authentication =
+            TestingAuthenticationToken("bob", "n/a", "ROLE_EDITOR")
+
+        // EDITOR (как у синхронного wiki_bundle_import) недостаточно: поверхность создания задач — ADMIN
+        assertThatThrownBy { bundleImportAsync.importBundleAsync("/imports/book.zip") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("ADMIN")
+        verifyNoInteractions(jobService, bundleService)
+    }
+
+    @Test
+    fun `wiki_bundle_import_async rejects a path outside allowed import dirs before creating a job`() {
+        whenever(bundleService.resolveHostBundlePath(Path.of("/etc/passwd")))
+            .thenThrow(IllegalArgumentException("File path is outside allowed import directories: /etc/passwd"))
+
+        assertThatThrownBy { bundleImportAsync.importBundleAsync("/etc/passwd") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("outside allowed import directories")
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
+    fun `wiki_bundle_import_async rejects invalid targetFolderId and waitTimeoutSec outside 0-120`() {
+        val realPath = Path.of("/data/imports/book.zip")
+        whenever(bundleService.resolveHostBundlePath(any())).thenReturn(realPath)
+
+        assertThatThrownBy { bundleImportAsync.importBundleAsync("/imports/book.zip", targetFolderId = "not-a-uuid") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("Invalid UUID")
+        assertThatThrownBy { bundleImportAsync.importBundleAsync("/imports/book.zip", waitTimeoutSec = -1) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        assertThatThrownBy { bundleImportAsync.importBundleAsync("/imports/book.zip", waitTimeoutSec = 121) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
+    fun `wiki_bundle_import_async with waitTimeoutSec polls to terminal status and reports waited=false`() {
+        val realPath = Path.of("/data/imports/book.zip")
+        whenever(bundleService.resolveHostBundlePath(any())).thenReturn(realPath)
+        whenever(jobService.create(eq(JobType.BUNDLE_IMPORT), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.BUNDLE_IMPORT, ownerUsername = "alice"))
+        whenever(jobService.get(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(
+                jobResponse(jobId, JobStatus.RUNNING, progress = JobProgress(4, 2, 0), currentItem = "chapter-1", type = JobType.BUNDLE_IMPORT),
+                jobResponse(jobId, JobStatus.SUCCEEDED, progress = JobProgress(4, 4, 0), type = JobType.BUNDLE_IMPORT)
+            )
+
+        val result = bundleImportAsync.importBundleAsync("/imports/book.zip", waitTimeoutSec = 5)
+
+        assertThat(result).containsEntry("waited", false).containsEntry("status", "SUCCEEDED").containsEntry("type", "BUNDLE_IMPORT")
+        assertThat(result["progress"]).isEqualTo(mapOf("total" to 4, "done" to 4, "failed" to 0))
         verify(jobService, times(2)).get(eq(jobId), eq("alice"), eq(true))
     }
 

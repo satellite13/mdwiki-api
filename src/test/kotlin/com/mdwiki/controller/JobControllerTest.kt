@@ -145,6 +145,44 @@ class JobControllerTest {
 
     @Test
     @WithMockUser(username = "admin", roles = ["ADMIN"])
+    fun `POST jobs accepts BUNDLE_IMPORT with zipPath and targetFolderId params for ADMIN with 202`() {
+        // REST-путь bundle import как durable job: отдельный эндпоинт не нужен — generic POST /api/jobs
+        // (ADMIN в SecurityConfig) валидирует type по enum'у, params (zipPath на хосте api, опц. targetFolderId)
+        // уходят в handler как есть. Синхронный POST /api/bundles/import остаётся для малых бандлов (multipart).
+        val folderId = UUID.randomUUID().toString()
+        val params = mapOf<String, Any?>("zipPath" to "/imports/book.zip", "targetFolderId" to folderId)
+        whenever(jobService.create(eq(JobType.BUNDLE_IMPORT), eq(params), eq("admin"))).thenReturn(
+            Job(id = jobId, type = JobType.BUNDLE_IMPORT, ownerUsername = "admin")
+        )
+        whenever(jobService.get(eq(jobId), eq("admin"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.QUEUED, type = JobType.BUNDLE_IMPORT))
+
+        mockMvc.post("/api/jobs") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"type": "BUNDLE_IMPORT", "params": {"zipPath": "/imports/book.zip", "targetFolderId": "$folderId"}}"""
+        }.andExpect {
+            status { isAccepted() }
+            header { string("Location", "/api/jobs/$jobId") }
+            jsonPath("$.id") { value(jobId.toString()) }
+            jsonPath("$.type") { value("BUNDLE_IMPORT") }
+            jsonPath("$.status") { value("QUEUED") }
+        }
+    }
+
+    @Test
+    @WithMockUser(username = "editor", roles = ["EDITOR"])
+    fun `POST jobs with BUNDLE_IMPORT is forbidden for non-ADMIN - sync POST bundles import stays the EDITOR path`() {
+        mockMvc.post("/api/jobs") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"type": "BUNDLE_IMPORT", "params": {"zipPath": "/imports/book.zip"}}"""
+        }.andExpect {
+            status { isForbidden() }
+        }
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
+    @WithMockUser(username = "admin", roles = ["ADMIN"])
     fun `POST jobs rejects unknown and missing type with 400`() {
         mockMvc.post("/api/jobs") {
             contentType = MediaType.APPLICATION_JSON

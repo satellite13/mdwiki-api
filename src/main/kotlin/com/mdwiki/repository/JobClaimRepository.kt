@@ -42,6 +42,7 @@ class JobClaimRepository(
         val id: UUID,
         val type: String,
         val attempt: Int,
+        val ownerUsername: String,
         val paramsJson: String,
         val cursor: String?
     )
@@ -91,6 +92,7 @@ class JobClaimRepository(
                 rs.getObject("id", UUID::class.java),
                 rs.getString("type"),
                 rs.getInt("attempt"),
+                rs.getString("owner_username"),
                 rs.getString("params"),
                 rs.getString("last_cursor")
             ) },
@@ -207,6 +209,20 @@ class JobClaimRepository(
         WHERE id = ? AND status = 'RUNNING' AND attempt = ?
         """.trimIndent(),
         cursor, leaseSeconds, id, attempt
+    ) == 1
+
+    /**
+     * Чекпоинт resumable-состояния обработчика, не помещающегося в короткий курсор ([JobHandle.updateParams]):
+     * перезаписывает `params` целиком + heartbeat. Только для RUNNING с тем же [attempt]. Может
+     * выполняться внутри tx шага handler'а (REQUIRED) — тогда чекпоинт коммитится атомарно с данными шага.
+     */
+    fun updateParams(id: UUID, attempt: Int, paramsJson: String, leaseSeconds: Long): Boolean = jdbc.update(
+        """
+        UPDATE jobs
+        SET params = ?::jsonb, lease_until = now() + (? * interval '1 second')
+        WHERE id = ? AND status = 'RUNNING' AND attempt = ?
+        """.trimIndent(),
+        paramsJson, leaseSeconds, id, attempt
     ) == 1
 
     /** Атомарно дописывает `[{item, message}]`, пока массив не достиг [cap]; только для RUNNING с тем же [attempt]. */
