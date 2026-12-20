@@ -34,6 +34,13 @@ interface PageRepository : JpaRepository<Page, UUID> {
     @Query("select p.id from Page p where p.deletedAt is null")
     fun findAllActiveIds(): List<UUID>
 
+    /**
+     * Slug и путь файла активных страниц (проекция): full-sync job считает орфанов без загрузки тел
+     * страниц; путь нужен, чтобы исключить PKM-страницы (файл под `.pkm/` скан не видит — не орфан).
+     */
+    @Query("select p.slug as slug, p.filePath as filePath from Page p where p.deletedAt is null")
+    fun findAllActiveRefs(): List<ActivePageRef>
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select p from Page p where p.slug = :slug")
     fun findBySlugForUpdate(@Param("slug") slug: String): Page?

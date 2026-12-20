@@ -7,6 +7,7 @@ import com.mdwiki.dto.JobPerItemError
 import com.mdwiki.dto.JobProgress
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -16,6 +17,8 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.JdbcTemplate
 import tools.jackson.databind.json.JsonMapper
+import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -30,6 +33,7 @@ import java.util.UUID
 class JobServiceTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var jobs: JobRepository
+    @Autowired lateinit var claims: JobClaimRepository
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     /** Jackson 3 mapper — тот, что Spring MVC использует для HTTP-тел. */
@@ -328,6 +332,7 @@ class JobServiceTest {
         // zombie (attempt 1) пишет — всё отклоняется
         assertThat(service.reportProgress(job.id!!, zombie, done = 9, total = 10, currentItem = "zombie.md")).isFalse()
         assertThat(service.updateCursor(job.id!!, zombie, "zombie-cursor")).isFalse()
+        assertThat(service.updateParams(job.id!!, zombie, mapper.createObjectNode().put("plan", "zombie"))).isFalse()
         assertThat(service.appendPerItemError(job.id!!, zombie, "z.md", "boom")).isFalse()
         assertThat(service.finish(job.id!!, zombie, JobStatus.SUCCEEDED, result = mapper.createObjectNode().put("done", 9)))
             .isFalse()
@@ -339,12 +344,15 @@ class JobServiceTest {
         assertThat(untouched.progressTotal).isEqualTo(10)
         assertThat(untouched.currentItem).isEqualTo("a.md")
         assertThat(untouched.lastCursor).isNull()
+        assertThat(untouched.params.has("plan")).isFalse()
         assertThat(untouched.perItemErrors).isEmpty()
         assertThat(untouched.result).isNull()
         assertThat(untouched.finishedAt).isNull()
 
-        // живой воркер продолжает и завершает
+        // живой воркер продолжает и завершает; чекпоинт params (план импорта) пишет только живой attempt
         assertThat(service.reportProgress(job.id!!, live, done = 2, total = 10)).isTrue()
+        assertThat(service.updateParams(job.id!!, live, mapper.createObjectNode().put("plan", "live"))).isTrue()
+        assertThat(jobs.findById(job.id!!).orElseThrow().params.path("plan").asText()).isEqualTo("live")
         assertThat(service.finish(job.id!!, live, JobStatus.SUCCEEDED)).isTrue()
         assertThat(jobs.findById(job.id!!).orElseThrow().status).isEqualTo(JobStatus.SUCCEEDED)
     }
@@ -456,6 +464,69 @@ class JobServiceTest {
         assertThat(queuedJson.get("result").isNull()).isTrue()
     }
 
+    @Test
+    fun `purge deletes only terminal jobs finished before cutoff and keeps queued, running and fresh terminal`() {
+        val cutoff = Instant.parse("2026-11-01T00:00:00Z")
+        // terminal и старые (по finished_at) — удаляются, все три terminal-статуса
+        val oldSucceeded = insertJob("alice", JobStatus.SUCCEEDED, createdAt = "2026-10-30T00:00:00Z", finishedAt = "2026-10-31T23:59:59Z")
+        val oldFailed = insertJob("bob", JobStatus.FAILED, createdAt = "2026-05-01T00:00:00Z", finishedAt = "2026-05-01T00:00:00Z")
+        val oldCancelled = insertJob("carol", JobStatus.CANCELLED, createdAt = "2026-01-01T00:00:00Z", finishedAt = "2026-01-01T00:00:00Z")
+        // terminal, но ровно на cutoff и после — остаются: «старше cutoff» строго
+        val atCutoff = insertJob("alice", JobStatus.SUCCEEDED, finishedAt = "2026-11-01T00:00:00Z")
+        val fresh = insertJob("alice", JobStatus.FAILED, finishedAt = "2026-12-19T00:00:00Z")
+        // не-terminal — остаются, даже созданные давно (finished_at у них NULL)
+        val queued = insertJob("alice", JobStatus.QUEUED, createdAt = "2026-01-01T00:00:00Z")
+        val running = insertJob("alice", JobStatus.RUNNING, createdAt = "2026-01-01T00:00:00Z")
+
+        assertThat(service.purgeTerminalJobsOlderThan(cutoff)).isEqualTo(3)
+
+        assertThat(remainingIds()).containsExactlyInAnyOrder(atCutoff, fresh, queued, running)
+    }
+
+    @Test
+    fun `purge counts real terminal transitions and is a no-op when nothing is old enough`() {
+        val cancelled = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        service.requestCancel(cancelled.id!!, "alice", isAdmin = false) // QUEUED → CANCELLED: finished_at = now
+        val succeeded = service.create(JobType.REINDEX_ALL, emptyMap(), "bob")
+        val attempt = claim(succeeded.id!!)!!
+        service.markRunning(succeeded.id!!, leaseSeconds = 60)
+        assertThat(service.finish(succeeded.id!!, attempt, JobStatus.SUCCEEDED)).isTrue()
+
+        // месяц назад ничего не завершалось — retention ничего не трогает
+        assertThat(service.purgeTerminalJobsOlderThan(Instant.now().minus(Duration.ofDays(30)))).isZero()
+        assertThat(remainingIds()).containsExactlyInAnyOrder(cancelled.id, succeeded.id)
+
+        // cutoff в будущем забирает обе завершённые (finished_at < cutoff) и возвращает счётчик
+        assertThat(service.purgeTerminalJobsOlderThan(Instant.now().plusSeconds(60))).isEqualTo(2)
+        assertThat(remainingIds()).isEmpty()
+        assertThat(service.purgeTerminalJobsOlderThan(Instant.now().plusSeconds(60))).isZero()
+    }
+
+    @Test
+    fun `purge deletes in batches of RETENTION_BATCH_SIZE until the batch comes back empty`() {
+        val cutoff = Instant.parse("2026-11-01T00:00:00Z")
+        val batchSize = JobService.RETENTION_BATCH_SIZE
+        val oldCount = batchSize * 2 + 500 // два полных батча и неполный, затем пустой
+        jdbc.update(
+            """
+            insert into jobs (type, owner_username, status, finished_at)
+            select 'REINDEX_ALL', 'alice', 'SUCCEEDED', '2026-10-01T00:00:00Z'::timestamptz from generate_series(1, ?)
+            """.trimIndent(),
+            oldCount
+        )
+        val fresh = insertJob("alice", JobStatus.FAILED, finishedAt = "2026-12-19T00:00:00Z")
+        val queued = insertJob("alice", JobStatus.QUEUED)
+
+        // Один батч — ровно batchSize строк; его tx закоммичена к возврату: счётчик читается снаружи без ожидания
+        assertThat(claims.deleteTerminalFinishedBeforeBatch(cutoff, batchSize)).isEqualTo(batchSize)
+        assertThat(countJobs()).isEqualTo(oldCount - batchSize + 2)
+
+        // Сервис докручивает батчи до пустого и суммирует: осталось oldCount − batchSize старых строк
+        assertThat(service.purgeTerminalJobsOlderThan(cutoff)).isEqualTo(oldCount - batchSize)
+        assertThat(remainingIds()).containsExactlyInAnyOrder(fresh, queued)
+        assertThat(service.purgeTerminalJobsOlderThan(cutoff)).isZero()
+    }
+
     /**
      * Эмуляция claimNext (Этап 2): единственное место, где растёт `attempt`; возвращает новый токен.
      * Как настоящий claimNext, ставит `started_at = now()` от часов БД (markRunning его не трогает).
@@ -480,4 +551,26 @@ class JobServiceTest {
     ) { "job $id not found" }
 
     private fun missingId(): UUID = UUID.randomUUID()
+
+    /** Сырой insert для retention-сценариев: finished_at в прошлом сервис дать не может (он ставит now()). */
+    private fun insertJob(
+        owner: String,
+        status: JobStatus,
+        createdAt: String = "2026-12-20T00:00:00Z",
+        finishedAt: String? = null
+    ): UUID {
+        val id = UUID.randomUUID()
+        jdbc.update(
+            """
+            insert into jobs (id, type, owner_username, status, created_at, finished_at)
+            values (?, 'REINDEX_ALL', ?, ?, ?::timestamptz, ?::timestamptz)
+            """.trimIndent(),
+            id, owner, status.name, createdAt, finishedAt
+        )
+        return id
+    }
+
+    private fun remainingIds(): List<UUID> = jdbc.queryForList("select id from jobs", UUID::class.java).filterNotNull()
+
+    private fun countJobs(): Int = jdbc.queryForObject("select count(*) from jobs", Int::class.java)!!
 }

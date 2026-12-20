@@ -1,0 +1,15 @@
+databaseChangeLog:
+  - changeSet:
+      id: 016-jobs-idx
+      author: mdwiki
+      changes:
+        - sql:
+            sql: |
+              -- Retention (JobRetentionTask): DELETE ... WHERE status IN (...) AND finished_at < ? LIMIT n
+              -- идёт по partial index — только terminal-строки с finished_at, без QUEUED/RUNNING.
+              CREATE INDEX idx_jobs_terminal_finished
+                ON jobs(finished_at)
+                WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED');
+      rollback:
+        - sql:
+            sql: DROP INDEX IF EXISTS idx_jobs_terminal_finished;

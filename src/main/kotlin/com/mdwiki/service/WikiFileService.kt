@@ -219,6 +219,26 @@ class WikiFileService(
             .startsWith(File(contentRoot(), PKM_DIR_NAME).toPath().toAbsolutePath().normalize())
 
     /**
+     * true, если файл страницы по пути [path] мог увидеть скан ТЕКУЩЕГО content root: путь пуст
+     * (DB-only) либо относительный (legacy/тестовый), либо абсолютный и лежит под корнем.
+     * Абсолютный путь вне корня — файл другого content dir (общий Postgres, несколько инстансов/
+     * тестовых контекстов): этот скан его не видит by construction, поэтому «файла нет в скане» для
+     * такой страницы — не орфанальность. [isPkmPath] и этот предикат считаются от СВОЕГО корня:
+     * чужой `.pkm/…` PKM-путём не признаётся, поэтому гвард «свой корень» обязателен отдельно.
+     *
+     * Побочный эффект: после переноса content dir страницы, чей `filePath` остался со старым абсолютным
+     * путём, неотличимы от чужого контекста — орфанами они больше не собираются, и fullSync/reconcile их
+     * автоматически не удалят. Чистка таких строк — разовая и ручная (SQL по префиксу старого корня).
+     */
+    fun isUnderContentRoot(path: String?): Boolean {
+        if (path.isNullOrBlank()) return true
+        val file = File(path).toPath()
+        if (!file.isAbsolute) return true
+        return file.toAbsolutePath().normalize()
+            .startsWith(contentRoot().toPath().toAbsolutePath().normalize())
+    }
+
+    /**
      * Перемещает файл страницы в корзину (soft-delete) и обновляет `page.filePath`.
      * @return false, если файла на диске не было (страница без файла — тоже валидный случай).
      */

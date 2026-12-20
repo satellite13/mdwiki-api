@@ -373,8 +373,8 @@ class JobRunnerIntegrationTest {
         val live = claims.claimNext(leaseSeconds = 60, maxAttempts = 3)!!.attempt
         assertThat(live).isEqualTo(zombie + 1)
 
-        val zombieHandle = JobHandle(job.id!!, zombie, params = mapper.createObjectNode(), cursor = null, service = service)
-        val liveHandle = JobHandle(job.id!!, live, params = mapper.createObjectNode(), cursor = null, service = service)
+        val zombieHandle = JobHandle(job.id!!, zombie, ownerUsername = "alice", params = mapper.createObjectNode(), cursor = null, service = service)
+        val liveHandle = JobHandle(job.id!!, live, ownerUsername = "alice", params = mapper.createObjectNode(), cursor = null, service = service)
 
         val logger = LoggerFactory.getLogger(JobHandle::class.java) as Logger
         val appender = ListAppender<ILoggingEvent>()

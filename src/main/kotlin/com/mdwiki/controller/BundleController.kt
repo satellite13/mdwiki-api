@@ -33,6 +33,13 @@ class BundleController(
         bundleService.export(request, response.outputStream)
     }
 
+    /**
+     * Синхронный импорт client-uploaded zip (EDITOR+, как остальные POST /api/bundles): остаётся для малых бандлов —
+     * атомарный all-or-nothing в одной транзакции ([BundleService.importBundle]), поток запроса нельзя
+     * сделать параметром durable-задачи. Для больших бандлов и zip'ов на хосте api — durable-задача
+     * `POST /api/jobs {"type": "BUNDLE_IMPORT", "params": {"zipPath", "targetFolderId"?}}` (ADMIN) или MCP
+     * `wiki_bundle_import_async`: прогресс/отмена/resume/per-item errors ([com.mdwiki.service.jobs.BundleImportJobHandler]).
+     */
     @PostMapping("/import")
     fun importBundle(
         @RequestParam("file") file: MultipartFile,

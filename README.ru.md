@@ -189,10 +189,11 @@ PURGE_DATA=true ./scripts/undeploy-k8s.sh
 | `attachments:upload` | только `POST /api/attachments` |
 | `bundles:export` | `POST /api/bundles/preview` и `POST /api/bundles/export` |
 | `bundles:import` | только `POST /api/bundles/import` |
+| `jobs:cancel` | только `POST /api/jobs/{id}/cancel` (отмена своей фоновой задачи; ADMIN — любой) |
 
 Ответ: `token`, `tokenType`, `scope`, `expiresAt`, `expiresInSeconds`, `usage`.
 
-Scopes живут в реестре `JwtScopes` (scope → method+path). Чужой путь → 403.
+Scopes живут в реестре `JwtScopes` (scope → method+path; `{id}` матчит один сегмент пути). Чужой путь → 403.
 
 Для больших картинок: `wiki_auth_token(scope=attachments:upload)` → `POST /api/attachments` (multipart `file`, опционально `pageId`). Мелкие файлы по-прежнему через `wiki_upload` (base64).
 

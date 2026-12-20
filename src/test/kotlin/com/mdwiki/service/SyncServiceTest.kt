@@ -63,7 +63,9 @@ class SyncServiceTest {
         whenever(platformTransactionManager.getTransaction(any())).thenReturn(mock<TransactionStatus>())
         doNothing().whenever(platformTransactionManager).commit(any())
         doNothing().whenever(platformTransactionManager).rollback(any())
-        wikiFileService = WikiFileService(props, fileWatcherService, folderRepository)
+        // spy без заглушек = настоящий сервис: тесты шага удаления проверяют, что дешёвые guard'ы
+        // отменяют полный Files.walk (findMarkdownFileForSlug) корня контента
+        wikiFileService = spy(WikiFileService(props, fileWatcherService, folderRepository))
         val wikiSyncEngine = WikiSyncEngine(
             pageRepository,
             pageMetadataService,
@@ -182,6 +184,20 @@ class SyncServiceTest {
     }
 
     @Test
+    fun `fullSync ignores a bare dot-md file - empty slug is a suspicious filesystem slug`() {
+        // Файл ровно «.md» → nameWithoutExtension = "": пустой slug не берётся в работу (иначе курсор
+        // full-sync job «files:» с ним не парсится на resume)
+        File(tempDir.toFile(), ".md").writeText("# No slug\nx")
+        mockPagedFindAll(emptyList())
+        whenever(pageRepository.save(any<Page>())).thenAnswer { it.arguments[0] }
+
+        val result = syncService.fullSync()
+
+        assertEquals(0, result.added)
+        verify(pageRepository, never()).save(argThat<Page> { slug == "" })
+    }
+
+    @Test
     fun `fullSync updates modified files`() {
         val file = File(tempDir.toFile(), "modified.md")
         file.writeText("Updated content")
@@ -252,6 +268,44 @@ class SyncServiceTest {
     }
 
     @Test
+    fun `fullSync never removes PKM pages - their files live under the pkm dir outside the scan`() {
+        // PKM-страницы owner-scoped: файл лежит под content/.pkm/<ownerId>/…, и скан исключает .pkm
+        // by design. «Нет в скане» для них — не орфанальность: иначе любой fullSync с другим content dir
+        // (общий Postgres в тестах — корень флейка PkmUserDeletionIntegrationTest) hard-делил бы их.
+        // Оба варианта: файл на диске есть (вне скана) и файла нет вовсе (DB-only).
+        val ownerId = UUID.randomUUID().toString()
+        val pkmDir = tempDir.resolve(".pkm").resolve(ownerId).resolve("inbox").toFile().apply { mkdirs() }
+        val pkmFile = File(pkmDir, "capture.md").apply { writeText("# Capture\nbody") }
+        val withFile = Page(id = UUID.randomUUID(), slug = "capture-1", title = "Capture", contentMd = "body")
+        withFile.filePath = pkmFile.absolutePath
+        val withoutFile = Page(id = UUID.randomUUID(), slug = "capture-2", title = "Capture 2")
+        withoutFile.filePath = tempDir.resolve(".pkm").resolve(ownerId).resolve("daily.md").toString()
+        val orphan = Page(id = UUID.randomUUID(), slug = "gone", title = "Gone")
+        orphan.filePath = tempDir.resolve("gone.md").toString()
+        mockPagedFindAll(listOf(withFile, withoutFile, orphan))
+
+        val result = syncService.fullSync()
+
+        // .pkm не сканируется → добавлений нет; удалён только настоящий орфан
+        assertEquals(0, result.added)
+        assertEquals(1, result.removed)
+        verify(pageRepository).delete(orphan)
+        verify(pageRepository, never()).delete(argThat<Page> { slug.startsWith("capture-") })
+    }
+
+    @Test
+    fun `reconcileFromDisk never removes PKM pages either`() {
+        val pkmPage = Page(id = UUID.randomUUID(), slug = "capture", title = "Capture")
+        pkmPage.filePath = tempDir.resolve(".pkm").resolve(UUID.randomUUID().toString()).resolve("capture.md").toString()
+        mockPagedFindAll(listOf(pkmPage))
+
+        val result = syncService.reconcileFromDisk()
+
+        assertEquals(0, result.removed)
+        verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    @Test
     fun `fullSync skips removal while after-commit markdown write is pending`() {
         val page = Page(id = UUID.randomUUID(), slug = "pending-write", title = "Pending")
         page.filePath = tempDir.resolve("pending-write.md").toString()
@@ -263,6 +317,108 @@ class SyncServiceTest {
 
         assertEquals(0, result.removed)
         verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    // ---- Шаги full-sync job: тот же wikiSyncLock/advisory-лок, но на один элемент ----
+
+    @Test
+    fun `syncFileStep takes the advisory lock before the upsert and returns the outcome`() {
+        File(tempDir.toFile(), "step-page.md").writeText("# Step\nbody")
+        whenever(pageRepository.save(any<Page>())).thenAnswer { it.arguments[0] }
+
+        val outcome = syncService.syncFileStep(File(tempDir.toFile(), "step-page.md"))
+
+        assertEquals(WikiSyncEngine.UpsertOutcome.ADDED, outcome)
+        inOrder(pageRepository) {
+            verify(pageRepository).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+            verify(pageRepository).findBySlug("step-page")
+        }
+        verify(pageRepository).save(argThat<Page> { slug == "step-page" && folder == null })
+    }
+
+    @Test
+    fun `removeMissingPageStep hard-deletes an orphan after the advisory lock`() {
+        val page = Page(id = UUID.randomUUID(), slug = "gone", title = "Gone")
+        page.filePath = tempDir.resolve("gone.md").toString()
+        whenever(pageRepository.findBySlug("gone")).thenReturn(page)
+
+        assertTrue(syncService.removeMissingPageStep("gone"))
+
+        inOrder(pageRepository) {
+            verify(pageRepository).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+            verify(pageRepository).delete(page)
+        }
+        verify(pageMetadataService).deleteSourceLinks(page)
+        verify(pageMetadataService).detachIncomingLinks(page)
+    }
+
+    @Test
+    fun `removeMissingPageStep skips when the markdown file is back on disk`() {
+        // Между сканом job'а и шагом файл вернулся (watcher его уже применил): guard watcher-пути.
+        // filePath страницы — другой путь, отложенной записи нет → дешёвые guard'ы не сработали,
+        // файл находит только полный walk корня
+        File(tempDir.toFile(), "returned.md").writeText("# Returned\nbody")
+        val page = Page(id = UUID.randomUUID(), slug = "returned", title = "Returned")
+        whenever(pageRepository.findBySlug("returned")).thenReturn(page)
+
+        assertFalse(syncService.removeMissingPageStep("returned"))
+
+        verify(wikiFileService).findMarkdownFileForSlug("returned")
+        verify(pageRepository, never()).delete(any<Page>())
+        verify(pageMetadataService, never()).deleteSourceLinks(any())
+    }
+
+    @Test
+    fun `removeMissingPageStep skips before walking when the file is back on the page's own path`() {
+        // Дешёвый guard вместо полного Files.walk корня (O(K×N) на K орфанов под wikiSyncLock):
+        // файл вернулся на тот же Page.filePath — stat одного пути
+        val file = File(tempDir.toFile(), "returned.md").apply { writeText("# Returned\nbody") }
+        val page = Page(id = UUID.randomUUID(), slug = "returned", title = "Returned")
+        page.filePath = file.absolutePath
+        whenever(pageRepository.findBySlug("returned")).thenReturn(page)
+
+        assertFalse(syncService.removeMissingPageStep("returned"))
+
+        verify(wikiFileService, never()).findMarkdownFileForSlug(any<String>())
+        verify(pageRepository, never()).delete(any<Page>())
+        verify(pageMetadataService, never()).deleteSourceLinks(any())
+    }
+
+    @Test
+    fun `removeMissingPageStep skips before walking while an after-commit markdown write is pending`() {
+        // Строка в БД есть, файла ещё нет (create/update пишут markdown после commit): guard без walk
+        val page = Page(id = UUID.randomUUID(), slug = "pending-write", title = "Pending")
+        page.filePath = tempDir.resolve("pending-write.md").toString()
+        whenever(pageRepository.findBySlug("pending-write")).thenReturn(page)
+
+        val removed = wikiFileService.withPendingDiskWrite(page.filePath!!) {
+            syncService.removeMissingPageStep("pending-write")
+        }
+
+        assertFalse(removed)
+        verify(wikiFileService, never()).findMarkdownFileForSlug(any<String>())
+        verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    @Test
+    fun `removeMissingPageStep returns false when the page is already gone`() {
+        whenever(pageRepository.findBySlug("vanished")).thenReturn(null)
+
+        assertFalse(syncService.removeMissingPageStep("vanished"))
+
+        verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    @Test
+    fun `finalizeFullSyncStep registers attachments and cleans tags only after removals`() {
+        whenever(attachmentService.syncFromDisk()).thenReturn(AttachmentService.AttachmentSyncResult(2))
+
+        assertEquals(2, syncService.finalizeFullSyncStep(cleanupOrphanedTags = false))
+        verify(pageMetadataService, never()).cleanupOrphanedTags()
+
+        assertEquals(2, syncService.finalizeFullSyncStep(cleanupOrphanedTags = true))
+        verify(pageRepository, times(2)).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+        verify(pageMetadataService).cleanupOrphanedTags()
     }
 
     private fun mockPagedFindAll(pages: List<Page>) {

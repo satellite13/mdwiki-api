@@ -195,11 +195,14 @@ class JobRunner(
             val handle = JobHandle(
                 jobId = claimed.id,
                 attempt = claimed.attempt,
+                ownerUsername = claimed.ownerUsername,
                 params = mapper.readTree(claimed.paramsJson),
                 cursor = claimed.cursor,
                 service = service
             )
             handler.run(handle)
+            // Чекпоинты handler'а (план импорта и т.п.) из params снимаются terminal-переходом
+            val checkpointParamKeys = handler.checkpointParamKeys
             if (handle.cancelObserved) {
                 val (done, total) = handle.reportedProgress
                 val cancelResult = mapper.createObjectNode()
@@ -208,21 +211,31 @@ class JobRunner(
                 finishSafely(
                     claimed, JobStatus.CANCELLED,
                     result = cancelResult,
-                    error = null
+                    error = null,
+                    stripParamKeys = checkpointParamKeys
                 )
             } else {
-                finishSafely(claimed, JobStatus.SUCCEEDED, result = handle.result, error = null)
+                finishSafely(claimed, JobStatus.SUCCEEDED, result = handle.result, error = null, stripParamKeys = checkpointParamKeys)
             }
         } catch (error: Exception) {
             log.error("Job {} attempt {} handler failed", claimed.id, claimed.attempt, error)
             // per_item_errors уже записаны handler'ом до падения; retry не автоматический.
-            finishSafely(claimed, JobStatus.FAILED, result = null, error = error.message ?: error.javaClass.simpleName)
+            finishSafely(
+                claimed, JobStatus.FAILED, result = null, error = error.message ?: error.javaClass.simpleName,
+                stripParamKeys = handler.checkpointParamKeys
+            )
         }
     }
 
     /** Fencing-finish: `false` (устаревший attempt) — штатный путь zombie-воркера, одноразовый WARN. */
-    private fun finishSafely(claimed: JobClaimRepository.ClaimedJob, status: JobStatus, result: JsonNode?, error: String?) {
-        if (!service.finish(claimed.id, claimed.attempt, status, result = result, error = error)) {
+    private fun finishSafely(
+        claimed: JobClaimRepository.ClaimedJob,
+        status: JobStatus,
+        result: JsonNode?,
+        error: String?,
+        stripParamKeys: Set<String> = emptySet()
+    ) {
+        if (!service.finish(claimed.id, claimed.attempt, status, result = result, error = error, stripParamKeys = stripParamKeys)) {
             log.warn(
                 "Job {} attempt {}: finish as {} refused — superseded by another worker",
                 claimed.id, claimed.attempt, status

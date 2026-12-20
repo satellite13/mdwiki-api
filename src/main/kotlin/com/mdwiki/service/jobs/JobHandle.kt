@@ -1,6 +1,7 @@
 package com.mdwiki.service.jobs
 
 import com.fasterxml.jackson.databind.JsonNode
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.mdwiki.service.JobService
 import org.slf4j.LoggerFactory
 import java.util.UUID
@@ -20,8 +21,10 @@ class JobHandle(
     val jobId: UUID,
     /** Fencing-токен попытки: инкрементирует и возвращает только claimNext. */
     val attempt: Int,
-    /** Параметры задачи (`jobs.params`), заданные при создании. */
-    val params: JsonNode,
+    /** Владелец задачи (`jobs.owner_username`): от его имени handler создаёт данные (страницы импорта и т.п.). */
+    val ownerUsername: String,
+    /** Параметры задачи (`jobs.params`): пользовательский ввод на входе, далее — как записал [updateParams]. */
+    params: JsonNode,
     cursor: String?,
     private val service: JobService
 ) {
@@ -32,6 +35,10 @@ class JobHandle(
      * (переживает recovery), далее обновляется [updateCursor].
      */
     var cursor: String? = cursor
+        private set
+
+    /** Параметры задачи — снимок с claim'а (как [cursor], переживают recovery); обновляется [updateParams]. */
+    var params: JsonNode = params
         private set
 
     /** Итоговый результат задачи — пишется в `jobs.result` при SUCCEEDED-финишe runner'ом. */
@@ -74,6 +81,18 @@ class JobHandle(
     fun updateCursor(cursor: String): Boolean {
         this.cursor = cursor
         return refusing { service.updateCursor(jobId, attempt, cursor) }
+    }
+
+    /**
+     * Чекпоинт resumable-состояния, не помещающегося в короткий курсор ([cursor] ≤ 512 симв.): перезаписывает
+     * `jobs.params` целиком (+ heartbeat) и локальный снимок [params]. Может вызываться внутри tx шага
+     * handler'а — тогда чекпоинт коммитится атомарно с данными шага (см. [JobService.updateParams]).
+     * `false` = запись отклонена (устаревший attempt).
+     */
+    fun updateParams(params: ObjectNode): Boolean {
+        val accepted = refusing { service.updateParams(jobId, attempt, params) }
+        if (accepted) this.params = params
+        return accepted
     }
 
     /** Дописывает `{item, message}` в capped-массив `per_item_errors`; `false` = запись отклонена/cap. */

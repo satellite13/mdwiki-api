@@ -34,11 +34,15 @@ class JobClaimRepository(
      */
     private val claimTransaction = TransactionTemplate(transactionManager)
 
+    /** Retention-батч ([deleteTerminalFinishedBeforeBatch]): своя короткая tx на каждый батч (REQUIRED). */
+    private val purgeTransaction = TransactionTemplate(transactionManager)
+
     /** Данные одной попытки из `RETURNING *` claim'а; [type] — сырое имя типа (может не иметь handler'а). */
     data class ClaimedJob(
         val id: UUID,
         val type: String,
         val attempt: Int,
+        val ownerUsername: String,
         val paramsJson: String,
         val cursor: String?
     )
@@ -88,6 +92,7 @@ class JobClaimRepository(
                 rs.getObject("id", UUID::class.java),
                 rs.getString("type"),
                 rs.getInt("attempt"),
+                rs.getString("owner_username"),
                 rs.getString("params"),
                 rs.getString("last_cursor")
             ) },
@@ -206,6 +211,20 @@ class JobClaimRepository(
         cursor, leaseSeconds, id, attempt
     ) == 1
 
+    /**
+     * Чекпоинт resumable-состояния обработчика, не помещающегося в короткий курсор ([JobHandle.updateParams]):
+     * перезаписывает `params` целиком + heartbeat. Только для RUNNING с тем же [attempt]. Может
+     * выполняться внутри tx шага handler'а (REQUIRED) — тогда чекпоинт коммитится атомарно с данными шага.
+     */
+    fun updateParams(id: UUID, attempt: Int, paramsJson: String, leaseSeconds: Long): Boolean = jdbc.update(
+        """
+        UPDATE jobs
+        SET params = ?::jsonb, lease_until = now() + (? * interval '1 second')
+        WHERE id = ? AND status = 'RUNNING' AND attempt = ?
+        """.trimIndent(),
+        paramsJson, leaseSeconds, id, attempt
+    ) == 1
+
     /** Атомарно дописывает `[{item, message}]`, пока массив не достиг [cap]; только для RUNNING с тем же [attempt]. */
     fun appendPerItemError(id: UUID, attempt: Int, entryJson: String, cap: Int): Boolean = jdbc.update(
         """
@@ -227,6 +246,10 @@ class JobClaimRepository(
      *
      * `cancel_requested` вычисляется из итогового статуса: CANCELLED фиксирует флаг кооперативной
      * отмены, поздний SUCCEEDED/FAILED его снимает.
+     *
+     * [stripParamKeys] — чекпоинты handler'а, снимаемые из `params` тем же UPDATE (`jsonb - text[]`;
+     * пустой список → `string_to_array('', ',')` = `{}` → params без изменений): после terminal-перехода
+     * resume невозможен, а `Job.params` грузится eagerly в list/get. Ключи — короткие идентификаторы без `,`.
      */
     fun finish(
         id: UUID,
@@ -234,15 +257,41 @@ class JobClaimRepository(
         status: JobStatus,
         resultJson: String?,
         error: String?,
-        finishedAt: Instant
+        finishedAt: Instant,
+        stripParamKeys: Set<String> = emptySet()
     ): Boolean = jdbc.update(
         """
         UPDATE jobs
         SET status = ?, finished_at = ?, lease_until = NULL, result = ?::jsonb, error = ?,
-            cancel_requested = (? = 'CANCELLED')
+            cancel_requested = (? = 'CANCELLED'), params = params - string_to_array(?, ',')
         WHERE id = ? AND attempt = ?
           AND (status = 'RUNNING' OR (status = 'QUEUED' AND ? = 'FAILED'))
         """.trimIndent(),
-        status.name, Timestamp.from(finishedAt), resultJson, error, status.name, id, attempt, status.name
+        status.name, Timestamp.from(finishedAt), resultJson, error, status.name, stripParamKeys.joinToString(","),
+        id, attempt, status.name
     ) == 1
+
+    /**
+     * Retention ([com.mdwiki.service.jobs.JobRetentionTask]), один батч: удаляет до [batchSize]
+     * terminal-задач, завершившихся раньше [cutoff]. Возраст считается по `finished_at`, который у
+     * terminal-задачи проставляют все три пути завершения ([finish], `JobService.requestCancel` из
+     * QUEUED, [requeueExpired]); QUEUED/RUNNING не попадают под правило по статусу. Подзапрос с
+     * LIMIT срезает батч через partial index `idx_jobs_terminal_finished` (changelog 016-jobs-idx);
+     * `0` — строк не осталось. Каждый батч — собственная короткая tx ([purgeTransaction]): один DELETE
+     * на всю историю держал бы блокировки и connection всё время выполнения и копил бы dead tuples
+     * одной транзакцией.
+     */
+    fun deleteTerminalFinishedBeforeBatch(cutoff: Instant, batchSize: Int): Int = purgeTransaction.execute {
+        jdbc.update(
+            """
+            DELETE FROM jobs
+            WHERE id IN (
+              SELECT id FROM jobs
+              WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND finished_at < ?
+              LIMIT ?
+            )
+            """.trimIndent(),
+            Timestamp.from(cutoff), batchSize
+        )
+    }
 }

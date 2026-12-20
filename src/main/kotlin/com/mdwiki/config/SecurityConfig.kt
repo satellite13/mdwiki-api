@@ -56,6 +56,10 @@ class SecurityConfig(
                     .requestMatchers(HttpMethod.POST, "/api/captures/**").hasAnyRole("EDITOR", "ADMIN")
                     // jobs: создание зеркально /api/sync/** (ADMIN), остальные — как /api/tasks/open (READER+)
                     .requestMatchers(HttpMethod.POST, "/api/jobs").hasRole("ADMIN")
+                    // Native EventSource не умеет Authorization-заголовок: SSE-стрим jobs, как и
+                    // /api/events/tree, аутентифицируется `?token=` в контроллере (RBAC там же).
+                    // Должно стоять до /api/jobs/** — правила применяются по порядку.
+                    .requestMatchers(HttpMethod.GET, "/api/jobs/*/events").permitAll()
                     .requestMatchers("/api/jobs/**").hasAnyRole("READER", "EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.GET, "/api/me/daily-notes/**").hasAnyRole("READER", "EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.PUT, "/api/me/daily-notes/**").hasAnyRole("EDITOR", "ADMIN")

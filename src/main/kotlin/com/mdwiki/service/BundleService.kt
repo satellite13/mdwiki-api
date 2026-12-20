@@ -14,6 +14,16 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.UUID
 
+/**
+ * Фасад над bundle-операциями. Импорт — два пути (решение Этапа 6b):
+ * - синхронный [importBundle] (REST `POST /api/bundles/import`, multipart) и [importFromPath] (MCP
+ *   `wiki_bundle_import`) — одна транзакция, атомарный all-or-nothing. Остаётся для малых бандлов:
+ *   multipart-поток нельзя сделать параметром durable-задачи (он исчезает с запросом), а атомарность
+ *   малого импорта — то, что нужно фронтенду и агентам;
+ * - durable-job `POST /api/jobs {"type": "BUNDLE_IMPORT", "params": {"zipPath", "targetFolderId"?}}` /
+ *   MCP `wiki_bundle_import_async` — zip на хосте api, прогресс/отмена/resume/per-item errors
+ *   ([com.mdwiki.service.jobs.BundleImportJobHandler]); путь валидируется тем же [resolveHostBundlePath].
+ */
 @Service
 class BundleService(
     private val collectBundleSelectionUseCase: CollectBundleSelectionUseCase,
@@ -47,12 +57,7 @@ class BundleService(
     }
 
     fun importFromPath(filePath: Path, targetFolderId: UUID?, username: String): BundleImportResponse {
-        val normalized = filePath.toAbsolutePath().normalize()
-        if (!Files.isRegularFile(normalized)) {
-            throw IllegalArgumentException("Bundle file does not exist: $normalized")
-        }
-        val realPath = normalized.toRealPath()
-        requireImportPathAllowed(realPath)
+        val realPath = resolveHostBundlePath(filePath)
         return Files.newInputStream(realPath).use { stream ->
             importBundleUseCase.execute(
                 zipStream = stream,
@@ -61,6 +66,22 @@ class BundleService(
                 declaredSizeBytes = Files.size(realPath)
             )
         }
+    }
+
+    /**
+     * Путь к zip на хосте api → реальный путь файла: существует, обычный файл, лежит внутри
+     * `mdwiki.attachments.allowed-import-dirs` (защита от LFI). Общая точка для синхронного
+     * [importFromPath] и BUNDLE_IMPORT job (handler повторяет проверку в каждой попытке — params
+     * переживают рестарт, а конфигурация могла измениться).
+     */
+    fun resolveHostBundlePath(filePath: Path): Path {
+        val normalized = filePath.toAbsolutePath().normalize()
+        if (!Files.isRegularFile(normalized)) {
+            throw IllegalArgumentException("Bundle file does not exist: $normalized")
+        }
+        val realPath = normalized.toRealPath()
+        requireImportPathAllowed(realPath)
+        return realPath
     }
 
     private fun requireImportPathAllowed(realPath: Path) {

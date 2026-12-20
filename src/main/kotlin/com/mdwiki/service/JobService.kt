@@ -10,6 +10,7 @@ import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.service.jobs.JobHandler
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
@@ -18,6 +19,7 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -124,6 +126,21 @@ class JobService(
     fun updateCursor(id: UUID, attempt: Int, cursor: String): Boolean =
         claims.updateCursor(id, attempt, cursor.take(MAX_CURSOR_LENGTH), config.leaseSeconds)
 
+    /**
+     * Чекпоинт resumable-состояния, не помещающегося в короткий курсор (план импорта bundle:
+     * slug-маппинг, id папок, имена вложений): перезаписывает `jobs.params` целиком + heartbeat,
+     * fencing по [attempt]. `params` не входит в [JobResponse] — пользовательского контракта не ломает.
+     *
+     * Единственное исключение из «строго вне внешней tx»: handler может вызвать его ИЗНУТРИ tx шага
+     * (REQUIRED присоединяется), чтобы чекпоинт коммитился атомарно с данными шага — иначе краш между
+     * коммитом шага и чекпоинтом оставил бы данные без плана. Цена: UPDATE держит строку `jobs` до конца
+     * шага, и `requestCancel` (SELECT … FOR UPDATE) ждёт его завершения; поэтому так делают только для
+     * коротких шагов (папки + вложения bundle, объём ограничен `mdwiki.bundle.max-size`).
+     */
+    @Transactional
+    fun updateParams(id: UUID, attempt: Int, params: JsonNode): Boolean =
+        claims.updateParams(id, attempt, mapper.writeValueAsString(params), config.leaseSeconds)
+
     /** SELECT `cancel_requested` для кооперативной отмены; отсутствующий attempt (zombie) → true. */
     @Transactional(readOnly = true)
     fun isCancelRequested(id: UUID, attempt: Int): Boolean = claims.isCancelRequested(id, attempt)
@@ -140,9 +157,18 @@ class JobService(
     /**
      * Терминальный переход; `false`, если задача уже завершена, attempt устарел (поздний zombie-handler)
      * либо из QUEUED приходит не-FAILED статус (незапускавшаяся задача не может SUCCEEDED/CANCELLED).
+     * [stripParamKeys] — чекпоинты handler'а ([JobHandler.checkpointParamKeys]), которые снимаются из
+     * `params` этим же UPDATE: после terminal-перехода resume невозможен, а params грузится eagerly.
      */
     @Transactional
-    fun finish(id: UUID, attempt: Int, status: JobStatus, result: JsonNode? = null, error: String? = null): Boolean {
+    fun finish(
+        id: UUID,
+        attempt: Int,
+        status: JobStatus,
+        result: JsonNode? = null,
+        error: String? = null,
+        stripParamKeys: Set<String> = emptySet()
+    ): Boolean {
         require(status.isTerminal) { "finish() requires a terminal job status, got $status" }
         return claims.finish(
             id,
@@ -150,8 +176,26 @@ class JobService(
             status,
             result?.let(mapper::writeValueAsString),
             error?.take(MAX_ERROR_LENGTH),
-            PersistentInstant.now()
+            PersistentInstant.now(),
+            stripParamKeys
         )
+    }
+
+    /**
+     * Retention: удаляет terminal-задачи (SUCCEEDED/FAILED/CANCELLED), завершившиеся раньше [cutoff];
+     * QUEUED/RUNNING не трогает. Батчами по [RETENTION_BATCH_SIZE] до пустого батча
+     * ([JobClaimRepository.deleteTerminalFinishedBeforeBatch]) — каждый батч в собственной короткой tx,
+     * поэтому метод не @Transactional и вызывать его надо вне внешней tx (иначе батчи сольются в одну
+     * длинную). Возвращает суммарное число удалённых строк. Вызывает ежедневный
+     * [com.mdwiki.service.jobs.JobRetentionTask] с cutoff = now − retention-days.
+     */
+    fun purgeTerminalJobsOlderThan(cutoff: Instant): Int {
+        var purged = 0
+        while (true) {
+            val deleted = claims.deleteTerminalFinishedBeforeBatch(cutoff, RETENTION_BATCH_SIZE)
+            if (deleted == 0) return purged
+            purged += deleted
+        }
     }
 
     // ---- helpers ----
@@ -190,5 +234,7 @@ class JobService(
         private const val MAX_ITEM_LENGTH = 512
         private const val MAX_CURSOR_LENGTH = 512
         private const val MAX_ERROR_LENGTH = 4000
+        /** Строк на один retention-батч ([purgeTerminalJobsOlderThan]): 1000 коротких DELETE вместо одного длинного. */
+        const val RETENTION_BATCH_SIZE = 1000
     }
 }

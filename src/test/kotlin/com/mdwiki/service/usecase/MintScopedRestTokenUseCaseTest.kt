@@ -8,6 +8,7 @@ import com.mdwiki.repository.UserRepository
 import com.mdwiki.security.JwtScopes
 import com.mdwiki.service.JwtService
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
@@ -71,6 +72,37 @@ class MintScopedRestTokenUseCaseTest {
 
         assertEquals(JwtScopes.BUNDLES_EXPORT, minted.scope)
         assertEquals(JwtScopes.BUNDLES_EXPORT, jwtService.parseToken(minted.token).scope)
+    }
+
+    @Test
+    fun `editor gets scoped jobs cancel token that opens only the cancel route`() {
+        whenever(userRepository.findByUsername("editor")).thenReturn(
+            User(id = UUID.randomUUID(), username = "editor", email = "e@e.com", passwordHash = "h", role = UserRole.EDITOR)
+        )
+
+        val minted = useCase().execute("editor", JwtScopes.JOBS_CANCEL)
+
+        assertEquals(JwtScopes.JOBS_CANCEL, minted.scope)
+        assertEquals(600, minted.expiresInSeconds)
+        assertTrue(jwtService.validateToken(minted.token))
+        val parsed = jwtService.parseToken(minted.token)
+        assertEquals("editor", parsed.username)
+        assertEquals(JwtScopes.JOBS_CANCEL, parsed.scope)
+        // скоуп в токене открывает cancel-роут с любым id и не открывает прежние upload-роуты
+        assertTrue(JwtScopes.allows(parsed.scope!!, "POST", "/api/jobs/${UUID.randomUUID()}/cancel"))
+        assertFalse(JwtScopes.allows(parsed.scope!!, "POST", "/api/pages/import"))
+        assertFalse(JwtScopes.allows(parsed.scope!!, "POST", "/api/jobs"))
+    }
+
+    @Test
+    fun `admin can mint the jobs cancel scope too`() {
+        whenever(userRepository.findByUsername("admin")).thenReturn(
+            User(id = UUID.randomUUID(), username = "admin", email = "a@a.com", passwordHash = "h", role = UserRole.ADMIN)
+        )
+
+        val minted = useCase().execute("admin", JwtScopes.JOBS_CANCEL)
+
+        assertEquals(JwtScopes.JOBS_CANCEL, jwtService.parseToken(minted.token).scope)
     }
 
     @Test
