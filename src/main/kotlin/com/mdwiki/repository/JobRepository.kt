@@ -13,16 +13,19 @@ import java.util.UUID
 /**
  * JPA-доступ к `jobs` для пользовательских операций (create/get/list/cancel).
  * Runner-переходы (claim, lease, progress) живут в [JobClaimRepository] через JdbcTemplate.
+ *
+ * Списки сортируются `created_at DESC, id DESC`: `id` — детерминированный tiebreaker для задач,
+ * созданных в одну микросекунду (обрезка по `PersistentInstant`), чтобы порядок не плавал между страницами.
  */
 interface JobRepository : JpaRepository<Job, UUID> {
 
-    fun findAllByOrderByCreatedAtDesc(pageable: Pageable): List<Job>
+    fun findAllByOrderByCreatedAtDescIdDesc(pageable: Pageable): List<Job>
 
-    fun findAllByStatusOrderByCreatedAtDesc(status: JobStatus, pageable: Pageable): List<Job>
+    fun findAllByStatusOrderByCreatedAtDescIdDesc(status: JobStatus, pageable: Pageable): List<Job>
 
-    fun findAllByOwnerUsernameOrderByCreatedAtDesc(ownerUsername: String, pageable: Pageable): List<Job>
+    fun findAllByOwnerUsernameOrderByCreatedAtDescIdDesc(ownerUsername: String, pageable: Pageable): List<Job>
 
-    fun findAllByOwnerUsernameAndStatusOrderByCreatedAtDesc(
+    fun findAllByOwnerUsernameAndStatusOrderByCreatedAtDescIdDesc(
         ownerUsername: String,
         status: JobStatus,
         pageable: Pageable

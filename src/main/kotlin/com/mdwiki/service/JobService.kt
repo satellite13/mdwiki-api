@@ -18,7 +18,6 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
-import java.time.Instant
 import java.util.UUID
 
 /**
@@ -28,8 +27,9 @@ import java.util.UUID
  * чужая задача неотличима от несуществующей (404 без утечки факта существования).
  *
  * Runner-хелперы (markRunning/reportProgress/updateCursor/appendPerItemError/finish) —
- * однотабличные UPDATE через [JobClaimRepository]: каждый heartbeat продлевает `lease_until`,
- * записи прогресса действуют только для RUNNING. Сам runner (claim/recovery) — Этап 2.
+ * однотабличные UPDATE через [JobClaimRepository]: каждый heartbeat продлевает `lease_until`
+ * (от часов БД), записи действуют только для RUNNING и сверяют fencing-токен `attempt`
+ * (см. блок ниже). Сам runner (claim/recovery) — Этап 2.
  */
 @Service
 class JobService(
@@ -50,13 +50,15 @@ class JobService(
 
     @Transactional(readOnly = true)
     fun list(requester: String, isAdmin: Boolean, status: JobStatus? = null, limit: Int = 50): List<JobResponse> {
-        val page = PageRequest.of(0, limit.coerceIn(1, MAX_LIMIT), Sort.by(Sort.Direction.DESC, "createdAt"))
+        // createdAt обрезается до микросекунд (PersistentInstant) — задачи, созданные в одну микросекунду,
+        // иначе идут в порядке, который PostgreSQL волен менять; id DESC делает порядок стабильным.
+        val page = PageRequest.of(0, limit.coerceIn(1, MAX_LIMIT), Sort.by(Sort.Direction.DESC, "createdAt", "id"))
         val found = if (isAdmin) {
-            if (status == null) jobs.findAllByOrderByCreatedAtDesc(page)
-            else jobs.findAllByStatusOrderByCreatedAtDesc(status, page)
+            if (status == null) jobs.findAllByOrderByCreatedAtDescIdDesc(page)
+            else jobs.findAllByStatusOrderByCreatedAtDescIdDesc(status, page)
         } else {
-            if (status == null) jobs.findAllByOwnerUsernameOrderByCreatedAtDesc(requester, page)
-            else jobs.findAllByOwnerUsernameAndStatusOrderByCreatedAtDesc(requester, status, page)
+            if (status == null) jobs.findAllByOwnerUsernameOrderByCreatedAtDescIdDesc(requester, page)
+            else jobs.findAllByOwnerUsernameAndStatusOrderByCreatedAtDescIdDesc(requester, status, page)
         }
         return found.map { toResponse(it, detailed = false) }
     }
@@ -82,40 +84,58 @@ class JobService(
 
     // ---- Внутреннее для runner'а/хендлеров (Этап 2+); lease продлевают markRunning/reportProgress/updateCursor,
     // appendPerItemError и finish lease не трогают (finish только обнуляет его) ----
+    //
+    // Контракт вызова: вызывать строго вне внешней транзакции — каждый вызов = отдельная короткая tx
+    // (TransactionTemplate per step, как в DeferredPageIndexer); handler-тело без @Transactional.
+    // Долгая handler-транзакция держала бы строку/connection и не давала бы heartbeat'ам коммититься,
+    // а zombie-воркер не отличался бы от живого по lease. Guard на isActualTransactionActive добавит Этап 2.
+    //
+    // [attempt] — fencing-токен попытки. Его инкрементирует и возвращает только claimNext (Этап 2);
+    // воркер передаёт токен во все вызовы, и записи zombie-воркера с устаревшим токеном
+    // (пережившего recovery, когда задачу перехватил новый воркер) отклоняются: он не может
+    // затереть прогресс/курсор/ошибки живого воркера и не может завершить задачу частично.
 
+    /** Первый шаг после claim/recovery; повторный вызов на живой lease вернёт false (см. [JobClaimRepository.markRunning]). */
     @Transactional
-    fun markRunning(id: UUID, leaseSeconds: Long = defaultLeaseSeconds): Boolean {
-        val now = PersistentInstant.now()
-        return claims.markRunning(id, startedAt = now, leaseUntil = now.plusSeconds(leaseSeconds))
-    }
+    fun markRunning(id: UUID, leaseSeconds: Long = defaultLeaseSeconds): Boolean =
+        claims.markRunning(id, startedAt = PersistentInstant.now(), leaseSeconds = leaseSeconds)
 
-    /** [failed] и [currentItem] = null оставляют прежние значения; lease продлевается. */
+    /** [failed] и [currentItem] = null оставляют прежние значения; lease продлевается. `currentItem` обрезается до `varchar(512)`. */
     @Transactional
     fun reportProgress(
         id: UUID,
+        attempt: Int,
         done: Int,
         total: Int,
         currentItem: String? = null,
         failed: Int? = null
-    ): Boolean = claims.updateProgress(id, done, total, failed, currentItem, leaseUntil())
+    ): Boolean = claims.updateProgress(
+        id, attempt, done, total, failed, currentItem?.take(MAX_ITEM_LENGTH), defaultLeaseSeconds
+    )
 
     @Transactional
-    fun updateCursor(id: UUID, cursor: String): Boolean = claims.updateCursor(id, cursor, leaseUntil())
+    fun updateCursor(id: UUID, attempt: Int, cursor: String): Boolean =
+        claims.updateCursor(id, attempt, cursor, defaultLeaseSeconds)
 
-    /** Возвращает false, если задача не RUNNING; при достижении cap запись молча не добавляется. */
+    /** Возвращает false, если задача не RUNNING/attempt устарел; при достижении cap запись молча не добавляется. */
     @Transactional
-    fun appendPerItemError(id: UUID, item: String, message: String): Boolean = claims.appendPerItemError(
+    fun appendPerItemError(id: UUID, attempt: Int, item: String, message: String): Boolean = claims.appendPerItemError(
         id,
+        attempt,
         mapper.writeValueAsString(JobPerItemError(item.take(MAX_ITEM_LENGTH), message.take(MAX_ERROR_LENGTH))),
         perItemErrorsCap
     )
 
-    /** Терминальный переход; `false`, если задача уже завершена (поздний zombie-handler). */
+    /**
+     * Терминальный переход; `false`, если задача уже завершена, attempt устарел (поздний zombie-handler)
+     * либо из QUEUED приходит не-FAILED статус (незапускавшаяся задача не может SUCCEEDED/CANCELLED).
+     */
     @Transactional
-    fun finish(id: UUID, status: JobStatus, result: JsonNode? = null, error: String? = null): Boolean {
+    fun finish(id: UUID, attempt: Int, status: JobStatus, result: JsonNode? = null, error: String? = null): Boolean {
         require(status.isTerminal) { "finish() requires a terminal job status, got $status" }
         return claims.finish(
             id,
+            attempt,
             status,
             result?.let(mapper::writeValueAsString),
             error?.take(MAX_ERROR_LENGTH),
@@ -132,8 +152,6 @@ class JobService(
         return job
     }
 
-    private fun leaseUntil(): Instant = PersistentInstant.now().plusSeconds(defaultLeaseSeconds)
-
     private fun toResponse(job: Job, detailed: Boolean) = JobResponse(
         id = requireNotNull(job.id) { "Job is not persisted" },
         type = job.type,
@@ -146,7 +164,8 @@ class JobService(
         startedAt = job.startedAt,
         finishedAt = job.finishedAt,
         error = job.error,
-        result = job.result,
+        // Jackson 3 (HTTP) рендерит jackson-2 JsonNode как bean — отдаём plain JSON (см. JobResponse.result).
+        result = PropertyJsonValues.toWire(job.result),
         perItemErrors = if (detailed) {
             job.perItemErrors.map { JobPerItemError(it.path("item").asText(), it.path("message").asText()) }
         } else {

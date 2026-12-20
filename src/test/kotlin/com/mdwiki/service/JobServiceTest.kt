@@ -15,11 +15,16 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.JdbcTemplate
+import tools.jackson.databind.json.JsonMapper
+import java.util.UUID
 
 /**
  * JobService поверх реальной БД: каждая команда сервиса коммитится отдельно,
  * поэтому runner-хелперы (JdbcTemplate) и JPA-чтения проверяются честно, без
  * устаревшего persistence context.
+ *
+ * `attempt`-токен воркер получает от claim'а (Этап 2); здесь claim эмулируется
+ * через [claim] — единственное место в тестах, где растёт `attempt`.
  */
 @SpringBootTest
 class JobServiceTest {
@@ -27,6 +32,8 @@ class JobServiceTest {
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
+    /** Jackson 3 mapper — тот, что Spring MVC использует для HTTP-тел. */
+    @Autowired lateinit var wire: JsonMapper
 
     @BeforeEach
     fun cleanJobs() {
@@ -60,6 +67,7 @@ class JobServiceTest {
         assertThat(response.status).isEqualTo(JobStatus.QUEUED)
         assertThat(response.progress).isEqualTo(JobProgress(0, 0, 0))
         assertThat(response.perItemErrors).isEmpty()
+        assertThat(response.result).isNull()
 
         assertThatThrownBy { service.get(foreign.id!!, "alice", isAdmin = false) }
             .isInstanceOf(NotFoundException::class.java)
@@ -96,6 +104,32 @@ class JobServiceTest {
     }
 
     @Test
+    fun `list breaks created_at ties by id descending`() {
+        // fixed ids: PostgreSQL compares uuid as unsigned bytes, whereas UUID.compareTo is signed on the
+        // most significant half — a Java-side sort of random ids would disagree with the database.
+        val older = UUID.fromString("00000000-0000-0000-0000-000000000001")
+        val newer = UUID.fromString("00000000-0000-0000-0000-000000000002")
+        // inserted newest-id first: without the id tiebreaker a backward index scan would return the
+        // physical (insertion) order, which here differs from id DESC — so the test discriminates.
+        for (id in listOf(newer, older)) {
+            jdbc.update(
+                "insert into jobs(id, type, owner_username, created_at) values (?, ?, ?, '2026-01-01T00:00:00Z')",
+                id, "REINDEX_ALL", "alice"
+            )
+        }
+        val latest = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val tied = listOf(newer, older)
+
+        assertThat(service.list("alice", isAdmin = false).map { it.id }).containsExactly(latest.id, *tied.toTypedArray())
+        assertThat(service.list("admin", isAdmin = true).map { it.id }).containsExactly(latest.id, *tied.toTypedArray())
+        assertThat(service.list("admin", isAdmin = true, status = JobStatus.QUEUED).map { it.id })
+            .containsExactly(latest.id, *tied.toTypedArray())
+        assertThat(service.list("alice", isAdmin = false, status = JobStatus.QUEUED).map { it.id })
+            .containsExactly(latest.id, *tied.toTypedArray())
+        assertThat(service.list("admin", isAdmin = true, status = JobStatus.RUNNING)).isEmpty()
+    }
+
+    @Test
     fun `cancel of a foreign or missing job is 404 for non-admin but allowed for admin`() {
         val bobs = service.create(JobType.REINDEX_ALL, emptyMap(), "bob")
 
@@ -113,13 +147,17 @@ class JobServiceTest {
     fun `cancel of a finished job conflicts`() {
         for (terminal in listOf(JobStatus.SUCCEEDED, JobStatus.FAILED, JobStatus.CANCELLED)) {
             val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
-            service.finish(job.id!!, terminal, error = if (terminal == JobStatus.FAILED) "boom" else null)
+            val attempt = claim(job.id!!)!!
+            assertThat(service.markRunning(job.id!!, leaseSeconds = 60)).isTrue()
+            assertThat(service.finish(job.id!!, attempt, terminal, error = if (terminal == JobStatus.FAILED) "boom" else null))
+                .isTrue()
 
             assertThatThrownBy { service.requestCancel(job.id!!, "alice", isAdmin = false) }
                 .isInstanceOf(ConflictException::class.java)
             val stored = jobs.findById(job.id!!).orElseThrow()
             assertThat(stored.status).isEqualTo(terminal)
-            assertThat(stored.cancelRequested).isFalse()
+            // CANCELLED через runner = кооперативная отмена: флаг фиксируется; SUCCEEDED/FAILED его снимают.
+            assertThat(stored.cancelRequested).isEqualTo(terminal == JobStatus.CANCELLED)
         }
     }
 
@@ -156,19 +194,22 @@ class JobServiceTest {
     @Test
     fun `runner helpers move the job through running, progress, cursor and capped per-item errors`() {
         val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val attempt = claim(job.id!!)!!
+        assertThat(attempt).isEqualTo(1)
 
         assertThat(service.markRunning(job.id!!, leaseSeconds = 1)).isTrue()
         val running = jobs.findById(job.id!!).orElseThrow()
         assertThat(running.status).isEqualTo(JobStatus.RUNNING)
+        // markRunning счётчик не трогает — attempt ведёт только claimNext
         assertThat(running.attempt).isEqualTo(1)
         assertThat(running.startedAt).isNotNull()
         assertThat(running.leaseUntil).isNotNull()
         val shortLease = running.leaseUntil!!
 
-        assertThat(service.reportProgress(job.id!!, done = 1, total = 3, currentItem = "a.md")).isTrue()
-        assertThat(service.reportProgress(job.id!!, done = 2, total = 3, failed = 1)).isTrue()
-        assertThat(service.updateCursor(job.id!!, "cursor-2")).isTrue()
-        assertThat(service.appendPerItemError(job.id!!, "a.md", "boom")).isTrue()
+        assertThat(service.reportProgress(job.id!!, attempt, done = 1, total = 3, currentItem = "a.md")).isTrue()
+        assertThat(service.reportProgress(job.id!!, attempt, done = 2, total = 3, failed = 1)).isTrue()
+        assertThat(service.updateCursor(job.id!!, attempt, "cursor-2")).isTrue()
+        assertThat(service.appendPerItemError(job.id!!, attempt, "a.md", "boom")).isTrue()
 
         val progressed = jobs.findById(job.id!!).orElseThrow()
         assertThat(progressed.progressDone).isEqualTo(2)
@@ -179,7 +220,6 @@ class JobServiceTest {
         assertThat(progressed.leaseUntil).isAfter(shortLease)
         assertThat(progressed.attempt).isEqualTo(1)
         assertThat(progressed.startedAt).isEqualTo(running.startedAt)
-
         val detailed = service.get(job.id!!, "alice", isAdmin = false)
         assertThat(detailed.progress).isEqualTo(JobProgress(3, 2, 1))
         assertThat(detailed.currentItem).isEqualTo("a.md")
@@ -189,9 +229,10 @@ class JobServiceTest {
     @Test
     fun `per-item errors stop growing at the cap of 50`() {
         val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val attempt = claim(job.id!!)!!
         service.markRunning(job.id!!, leaseSeconds = 60)
 
-        repeat(60) { index -> service.appendPerItemError(job.id!!, "page-$index.md", "failure $index") }
+        repeat(60) { index -> service.appendPerItemError(job.id!!, attempt, "page-$index.md", "failure $index") }
 
         val stored = jobs.findById(job.id!!).orElseThrow()
         assertThat(stored.perItemErrors.size()).isEqualTo(50)
@@ -202,10 +243,11 @@ class JobServiceTest {
     @Test
     fun `finish writes terminal status, result, error and clears the lease`() {
         val succeeded = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val succeededAttempt = claim(succeeded.id!!)!!
         service.markRunning(succeeded.id!!, leaseSeconds = 60)
-        service.reportProgress(succeeded.id!!, done = 2, total = 2)
+        service.reportProgress(succeeded.id!!, succeededAttempt, done = 2, total = 2)
 
-        assertThat(service.finish(succeeded.id!!, JobStatus.SUCCEEDED, result = mapper.createObjectNode()
+        assertThat(service.finish(succeeded.id!!, succeededAttempt, JobStatus.SUCCEEDED, result = mapper.createObjectNode()
             .put("total", 2).put("reindexed", 2).put("failed", 0))).isTrue()
         val done = jobs.findById(succeeded.id!!).orElseThrow()
         assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
@@ -215,35 +257,211 @@ class JobServiceTest {
         assertThat(done.error).isNull()
 
         val failed = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val failedAttempt = claim(failed.id!!)!!
         service.markRunning(failed.id!!, leaseSeconds = 60)
-        assertThat(service.finish(failed.id!!, JobStatus.FAILED, error = "handler exploded")).isTrue()
+        assertThat(service.finish(failed.id!!, failedAttempt, JobStatus.FAILED, error = "handler exploded")).isTrue()
         val errored = jobs.findById(failed.id!!).orElseThrow()
         assertThat(errored.status).isEqualTo(JobStatus.FAILED)
         assertThat(errored.error).isEqualTo("handler exploded")
         assertThat(errored.result).isNull()
 
-        assertThat(service.finish(succeeded.id!!, JobStatus.FAILED, error = "late zombie write")).isFalse()
+        // повторный finish (поздний zombie-handler) строку не переписывает
+        assertThat(service.finish(succeeded.id!!, succeededAttempt, JobStatus.FAILED, error = "late zombie write")).isFalse()
         assertThat(jobs.findById(succeeded.id!!).orElseThrow().status).isEqualTo(JobStatus.SUCCEEDED)
-        assertThat(service.markRunning(missingId(), leaseSeconds = 60)).isFalse()
-        assertThat(service.reportProgress(missingId(), 1, 1)).isFalse()
-        assertThat(service.updateCursor(missingId(), "c")).isFalse()
-        assertThat(service.appendPerItemError(missingId(), "x", "y")).isFalse()
-        assertThat(service.finish(missingId(), JobStatus.CANCELLED)).isFalse()
+
+        val missing = missingId()
+        assertThat(service.markRunning(missing, leaseSeconds = 60)).isFalse()
+        assertThat(service.reportProgress(missing, 0, 1, 1)).isFalse()
+        assertThat(service.updateCursor(missing, 0, "c")).isFalse()
+        assertThat(service.appendPerItemError(missing, 0, "x", "y")).isFalse()
+        assertThat(service.finish(missing, 0, JobStatus.FAILED)).isFalse()
     }
 
     @Test
     fun `finish rejects non-terminal status and progress on a non-running job is ignored`() {
         val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
-        assertThatThrownBy { service.finish(job.id!!, JobStatus.RUNNING) }
+        assertThatThrownBy { service.finish(job.id!!, 0, JobStatus.RUNNING) }
             .isInstanceOf(IllegalArgumentException::class.java)
 
-        assertThat(service.reportProgress(job.id!!, done = 1, total = 1)).isFalse()
-        assertThat(service.appendPerItemError(job.id!!, "a.md", "boom")).isFalse()
-        assertThat(service.updateCursor(job.id!!, "cursor")).isFalse()
+        assertThat(service.reportProgress(job.id!!, 0, done = 1, total = 1)).isFalse()
+        assertThat(service.appendPerItemError(job.id!!, 0, "a.md", "boom")).isFalse()
+        assertThat(service.updateCursor(job.id!!, 0, "cursor")).isFalse()
         assertThat(jobs.findById(job.id!!).orElseThrow().progressDone).isZero()
 
-        assertThat(service.finish(job.id!!, JobStatus.CANCELLED)).isTrue()
+        // из QUEUED runner может завершить только FAILED (pre-flight отказ до markRunning):
+        // незапускавшаяся задача не бывает SUCCEEDED, а её отмена идёт через requestCancel
+        assertThat(service.finish(job.id!!, 0, JobStatus.SUCCEEDED)).isFalse()
+        assertThat(service.finish(job.id!!, 0, JobStatus.CANCELLED)).isFalse()
+        assertThat(jobs.findById(job.id!!).orElseThrow().status).isEqualTo(JobStatus.QUEUED)
+
+        assertThat(service.finish(job.id!!, 0, JobStatus.FAILED, error = "handler unavailable")).isTrue()
+        val stored = jobs.findById(job.id!!).orElseThrow()
+        assertThat(stored.status).isEqualTo(JobStatus.FAILED)
+        assertThat(stored.error).isEqualTo("handler unavailable")
+        assertThat(stored.cancelRequested).isFalse()
     }
 
-    private fun missingId(): java.util.UUID = java.util.UUID.randomUUID()
+    @Test
+    fun `stale attempt is fenced - a zombie worker cannot overwrite progress, cursor, errors or finish`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val zombie = claim(job.id!!)!!
+        assertThat(service.markRunning(job.id!!, leaseSeconds = 60)).isTrue()
+        assertThat(service.reportProgress(job.id!!, zombie, done = 1, total = 10, currentItem = "a.md")).isTrue()
+
+        // recovery: lease истёк, задачу перехватил новый воркер → attempt = 2
+        jdbc.update("update jobs set lease_until = now() - interval '1 hour' where id = ?", job.id)
+        val live = claim(job.id!!)!!
+        assertThat(live).isEqualTo(zombie + 1)
+        assertThat(service.markRunning(job.id!!, leaseSeconds = 60)).isTrue()
+
+        // zombie (attempt 1) пишет — всё отклоняется
+        assertThat(service.reportProgress(job.id!!, zombie, done = 9, total = 10, currentItem = "zombie.md")).isFalse()
+        assertThat(service.updateCursor(job.id!!, zombie, "zombie-cursor")).isFalse()
+        assertThat(service.appendPerItemError(job.id!!, zombie, "z.md", "boom")).isFalse()
+        assertThat(service.finish(job.id!!, zombie, JobStatus.SUCCEEDED, result = mapper.createObjectNode().put("done", 9)))
+            .isFalse()
+
+        val untouched = jobs.findById(job.id!!).orElseThrow()
+        assertThat(untouched.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(untouched.attempt).isEqualTo(live)
+        assertThat(untouched.progressDone).isEqualTo(1)
+        assertThat(untouched.progressTotal).isEqualTo(10)
+        assertThat(untouched.currentItem).isEqualTo("a.md")
+        assertThat(untouched.lastCursor).isNull()
+        assertThat(untouched.perItemErrors).isEmpty()
+        assertThat(untouched.result).isNull()
+        assertThat(untouched.finishedAt).isNull()
+
+        // живой воркер продолжает и завершает
+        assertThat(service.reportProgress(job.id!!, live, done = 2, total = 10)).isTrue()
+        assertThat(service.finish(job.id!!, live, JobStatus.SUCCEEDED)).isTrue()
+        assertThat(jobs.findById(job.id!!).orElseThrow().status).isEqualTo(JobStatus.SUCCEEDED)
+    }
+
+    @Test
+    fun `markRunning is a one-shot first step - live lease is not re-run, terminal is refused, expired lease recovers`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val id = job.id!!
+        val attempt = claim(id)!!
+
+        assertThat(service.markRunning(id, leaseSeconds = 120)).isTrue()
+        val running = jobs.findById(id).orElseThrow()
+        assertThat(running.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(running.attempt).isEqualTo(attempt)
+        val startedAt = running.startedAt
+        assertThat(startedAt).isNotNull()
+        // lease считается от часов БД: остаток в БД ≈ leaseSeconds независимо от часов JVM
+        assertThat(secondsOfLeaseLeft(id)).isBetween(115.0, 120.5)
+
+        // повторный вызов на живой lease → false; started_at и lease не тронуты
+        assertThat(service.markRunning(id, leaseSeconds = 1)).isFalse()
+        val again = jobs.findById(id).orElseThrow()
+        assertThat(again.startedAt).isEqualTo(startedAt)
+        assertThat(secondsOfLeaseLeft(id)).isBetween(115.0, 120.5)
+
+        // recovery: lease истёк → RUNNING перезапускается, started_at переживает попытку
+        jdbc.update("update jobs set lease_until = now() - interval '1 hour' where id = ?", id)
+        assertThat(service.markRunning(id, leaseSeconds = 120)).isTrue()
+        val recovered = jobs.findById(id).orElseThrow()
+        assertThat(recovered.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(recovered.attempt).isEqualTo(attempt)
+        assertThat(recovered.startedAt).isEqualTo(startedAt)
+        assertThat(secondsOfLeaseLeft(id)).isBetween(115.0, 120.5)
+
+        // терминальная задача → false
+        assertThat(service.finish(id, attempt, JobStatus.SUCCEEDED)).isTrue()
+        assertThat(service.markRunning(id, leaseSeconds = 60)).isFalse()
+        assertThat(jobs.findById(id).orElseThrow().status).isEqualTo(JobStatus.SUCCEEDED)
+
+        // отменённая из QUEUED → false: воркер её больше не поднимет
+        val cancelled = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        service.requestCancel(cancelled.id!!, "alice", isAdmin = false)
+        assertThat(service.markRunning(cancelled.id!!, leaseSeconds = 60)).isFalse()
+        assertThat(jobs.findById(cancelled.id!!).orElseThrow().status).isEqualTo(JobStatus.CANCELLED)
+
+        assertThat(service.markRunning(missingId(), leaseSeconds = 60)).isFalse()
+    }
+
+    @Test
+    fun `oversized per-item fields, current item and finish error are truncated`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val attempt = claim(job.id!!)!!
+        service.markRunning(job.id!!, leaseSeconds = 60)
+
+        assertThat(service.reportProgress(job.id!!, attempt, done = 1, total = 2, currentItem = "c".repeat(600))).isTrue()
+        assertThat(service.appendPerItemError(job.id!!, attempt, "x".repeat(600), "m".repeat(5000))).isTrue()
+        assertThat(service.appendPerItemError(job.id!!, attempt, "short.md", "short")).isTrue()
+        val stored = jobs.findById(job.id!!).orElseThrow()
+        assertThat(stored.currentItem).hasSize(512)
+        val entry = stored.perItemErrors.first()
+        assertThat(entry.path("item").asText()).hasSize(512)
+        assertThat(entry.path("message").asText()).hasSize(4000)
+        assertThat(stored.perItemErrors[1].path("item").asText()).isEqualTo("short.md")
+        assertThat(stored.perItemErrors[1].path("message").asText()).isEqualTo("short")
+
+        assertThat(service.finish(job.id!!, attempt, JobStatus.FAILED, error = "e".repeat(5000))).isTrue()
+        assertThat(jobs.findById(job.id!!).orElseThrow().error).hasSize(4000)
+    }
+
+    @Test
+    fun `result renders as plain JSON through the Jackson 3 mapper used for HTTP bodies`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val attempt = claim(job.id!!)!!
+        service.markRunning(job.id!!, leaseSeconds = 60)
+        val result = mapper.createObjectNode()
+            .put("total", 2)
+            .put("ratio", 0.5)
+            .put("dryRun", false)
+            .put("note", "ok")
+        result.putNull("missing")
+        result.putArray("pages").add("a.md").add("b.md")
+        result.putObject("nested").put("ok", true)
+        assertThat(service.finish(job.id!!, attempt, JobStatus.SUCCEEDED, result = result)).isTrue()
+
+        // Jackson 3 сериализовал бы jackson-2 JsonNode как bean ({"array":false,…,"nodeType":"OBJECT"})
+        val tree = wire.readTree(wire.writeValueAsString(service.get(job.id!!, "alice", isAdmin = false)))
+        val rendered = tree.get("result")
+        assertThat(rendered.isObject()).isTrue()
+        assertThat(rendered.has("nodeType")).isFalse()
+        assertThat(rendered.get("total").isNumber()).isTrue()
+        assertThat(rendered.get("total").asInt()).isEqualTo(2)
+        assertThat(rendered.get("ratio").asDouble()).isEqualTo(0.5)
+        assertThat(rendered.get("dryRun").asBoolean()).isFalse()
+        assertThat(rendered.get("note").asText()).isEqualTo("ok")
+        assertThat(rendered.get("missing").isNull()).isTrue()
+        assertThat(rendered.get("pages").isArray()).isTrue()
+        assertThat(rendered.get("pages").size()).isEqualTo(2)
+        assertThat(rendered.get("pages").get(1).asText()).isEqualTo("b.md")
+        assertThat(rendered.get("nested").get("ok").asBoolean()).isTrue()
+        // список отдаёт тот же result
+        val listed = wire.readTree(wire.writeValueAsString(service.list("alice", isAdmin = false)))
+        assertThat(listed.get(0).get("result").get("total").asInt()).isEqualTo(2)
+
+        // null-результат остаётся JSON null
+        val queued = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val queuedJson = wire.readTree(wire.writeValueAsString(service.get(queued.id!!, "alice", isAdmin = false)))
+        assertThat(queuedJson.get("result").isNull()).isTrue()
+    }
+
+    /** Эмуляция claimNext (Этап 2): единственное место, где растёт `attempt`; возвращает новый токен. */
+    private fun claim(id: UUID): Int? {
+        val claimed = jdbc.update(
+            """
+            update jobs set attempt = attempt + 1
+            where id = ? and (status = 'QUEUED' or (status = 'RUNNING' and lease_until < now()))
+            """.trimIndent(),
+            id
+        ) == 1
+        return if (claimed) jdbc.queryForObject("select attempt from jobs where id = ?", Int::class.java, id) else null
+    }
+
+    private fun secondsOfLeaseLeft(id: UUID): Double = requireNotNull(
+        jdbc.queryForObject(
+            "select extract(epoch from (lease_until - now()))::double precision from jobs where id = ?",
+            Double::class.java,
+            id
+        )
+    ) { "job $id not found" }
+
+    private fun missingId(): UUID = UUID.randomUUID()
 }
