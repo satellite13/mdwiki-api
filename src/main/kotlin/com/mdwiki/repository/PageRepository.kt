@@ -50,6 +50,16 @@ interface PageRepository : JpaRepository<Page, UUID> {
 
     // Без EntityGraph: join fetch коллекции сломал бы пагинацию; N+1 по tags закрыт @BatchSize на Page.tags.
     fun findAllByDeletedAtIsNull(pageable: Pageable): org.springframework.data.domain.Page<Page>
+
+    /** Число активных страниц — total для reindex-job'а (фиксируется до цикла курсорной итерации). */
+    fun countByDeletedAtIsNull(): Long
+
+    /**
+     * Курсорная итерация reindex-job'а ([com.mdwiki.service.jobs.ReindexAllJobHandler]): порции
+     * активных страниц в порядке id PostgreSQL — том же, по которому сравнивается курсор `id > :cursor`.
+     */
+    fun findAllByDeletedAtIsNullOrderById(pageable: Pageable): List<Page>
+    fun findAllByDeletedAtIsNullAndIdGreaterThanOrderById(idGreaterThan: UUID, pageable: Pageable): List<Page>
     fun existsBySlug(slug: String): Boolean
     fun findByFolderId(folderId: UUID?): List<Page>
 

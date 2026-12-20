@@ -18,8 +18,6 @@ import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
-import org.springframework.boot.test.context.TestConfiguration
-import org.springframework.context.annotation.Bean
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
@@ -48,13 +46,13 @@ class JobRunnerIntegrationTest {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
-    @Autowired lateinit var testHandler: TestJobHandler
 
-    @TestConfiguration(proxyBeanMethods = false)
-    class HandlerConfiguration {
-        @Bean
-        fun testJobHandler(): TestJobHandler = TestJobHandler()
-    }
+    /**
+     * Тестовый handler: поведение задаётся per-job из теста (единый JobType.REINDEX_ALL в enum).
+     * НЕ бин контекста: контекстный [JobRunner] уже собрал [ReindexAllJobHandler] — второй handler
+     * типа REINDEX_ALL уронил бы старт контекста дубликатом (check в реестре раннера).
+     */
+    private lateinit var testHandler: TestJobHandler
 
     /** Тестовый handler: поведение задаётся per-job из теста (единый JobType.REINDEX_ALL в enum). */
     class TestJobHandler : JobHandler {
@@ -90,7 +88,7 @@ class JobRunnerIntegrationTest {
     @BeforeEach
     fun cleanJobs() {
         jdbc.update("delete from jobs")
-        testHandler.reset()
+        testHandler = TestJobHandler()
         runner = JobRunner(claims, service, listOf(testHandler), JobsRunnerConfig(pollIntervalMs = 3_600_000), mapper, transactionManager)
     }
 

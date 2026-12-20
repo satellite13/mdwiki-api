@@ -54,6 +54,9 @@ class SecurityConfig(
                     .requestMatchers("/api/me/views/**").hasAnyRole("READER", "EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.POST, "/api/tasks/complete").hasAnyRole("EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.POST, "/api/captures/**").hasAnyRole("EDITOR", "ADMIN")
+                    // jobs: создание зеркально /api/sync/** (ADMIN), остальные — как /api/tasks/open (READER+)
+                    .requestMatchers(HttpMethod.POST, "/api/jobs").hasRole("ADMIN")
+                    .requestMatchers("/api/jobs/**").hasAnyRole("READER", "EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.GET, "/api/me/daily-notes/**").hasAnyRole("READER", "EDITOR", "ADMIN")
                     .requestMatchers(HttpMethod.PUT, "/api/me/daily-notes/**").hasAnyRole("EDITOR", "ADMIN")
                     .requestMatchers(

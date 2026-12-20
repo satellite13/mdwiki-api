@@ -50,12 +50,13 @@ class JobHandle(
 
     /**
      * Прогресс + heartbeat (продлевает lease от часов БД). `false` = запись отклонена
-     * (устаревший attempt) — handler'у стоит завершить цикл.
+     * (устаревший attempt) — handler'у стоит завершить цикл. [failed] = null оставляет
+     * прежнее значение `progress_failed` (инкрементирующие handler'ы передают счётчик сами).
      */
-    fun progress(done: Int, total: Int, currentItem: String? = null): Boolean {
+    fun progress(done: Int, total: Int, currentItem: String? = null, failed: Int? = null): Boolean {
         lastDone = done
         lastTotal = total
-        return refusing { service.reportProgress(jobId, attempt, done, total, currentItem) }
+        return refusing { service.reportProgress(jobId, attempt, done, total, currentItem, failed) }
     }
 
     /**

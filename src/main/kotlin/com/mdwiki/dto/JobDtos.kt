@@ -3,6 +3,7 @@ package com.mdwiki.dto
 import com.fasterxml.jackson.annotation.JsonInclude
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import jakarta.validation.constraints.NotNull
 import java.time.Instant
 import java.util.UUID
 
@@ -40,4 +41,12 @@ data class JobResponse(
     /** Заполняется только в GET по id; в списках null (ключ опускается), чтобы не тянуть до cap записей на каждую задачу. */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     val perItemErrors: List<JobPerItemError>? = null
+)
+
+/** Тело POST /api/jobs. Отсутствующий type → 400 (валидация), неизвестный → 400 (Jackson enum). */
+data class CreateJobRequest(
+    @field:NotNull
+    val type: JobType?,
+    /** Jackson 3 (без Kotlin-модуля) не применяет default и передаёт null — поле nullable, default даёт контроллер. */
+    val params: Map<String, Any?>? = null
 )
