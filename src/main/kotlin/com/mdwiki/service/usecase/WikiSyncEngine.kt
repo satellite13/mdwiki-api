@@ -3,6 +3,7 @@ package com.mdwiki.service.usecase
 import com.mdwiki.config.WikiProperties
 import com.mdwiki.model.Folder
 import com.mdwiki.model.Page
+import com.mdwiki.repository.ActivePageRef
 import com.mdwiki.repository.FolderRepository
 import com.mdwiki.repository.PageRepository
 import com.mdwiki.rag.RagService
@@ -72,7 +73,7 @@ class WikiSyncEngine(
         }
 
         for ((slug, page) in existingBySlug) {
-            if (slug !in filesBySlug && removeMissingPage(page)) removed++
+            if (slug !in filesBySlug && !isPkmPage(page) && removeMissingPage(page)) removed++
         }
 
         if (removed > 0) {
@@ -113,6 +114,10 @@ class WikiSyncEngine(
      * первый встреченный файл. Порядок — по slug: стабильный и воспроизводимый, курсор
      * full-sync job сравнивает slug.
      *
+     * Орфаны относительно этого снимка считаются через [findOrphanSlugs] (монолитный [fullSync] —
+     * тем же правилом [isPkmPage]): страницы из `.pkm`-поддерева скан не видит by design, поэтому
+     * «нет в снимке» для них — не орфанальность.
+     *
      * `null` — корень контента отсутствовал (только что создан): sync ничего не делает — в частности,
      * не считает все страницы «орфанами» (как монолитный [fullSync]).
      */
@@ -147,15 +152,43 @@ class WikiSyncEngine(
     }
 
     /**
+     * Орфаны full sync для снимка [collectSyncFiles]: активные страницы без файла в снимке, по slug
+     * (курсор удалений full-sync job сравнивает slug). Только чтение (проекция [ActivePageRef], без тел
+     * страниц), вне блокировок. PKM-страницы ([isPkmPage]) не входят: их файлы скан исключает by design.
+     */
+    fun findOrphanSlugs(files: Map<String, File>): List<String> =
+        pageRepository.findAllActiveRefs()
+            .filter { it.getSlug() !in files && !isPkmPage(it.getFilePath()) }
+            .map { it.getSlug() }
+            .sorted()
+
+    /**
+     * PKM-страница: файл лежит под `<contentDir>/.pkm/<ownerId>/…` ([WikiFileService.isPkmPath]).
+     * Скан sync'а ([collectSyncFiles]) и watcher исключают `.pkm`, поэтому «страницы нет в скане»
+     * для PKM-страницы — не признак орфанальности: удаление по этому признаку hard-делило бы все
+     * owner-scoped страницы любого fullSync с другим content dir (общий Postgres в тестах — корень
+     * флейка PkmUserDeletionIntegrationTest). Пустой/относительный путь не считается PKM-путём.
+     */
+    fun isPkmPage(filePath: String?): Boolean =
+        !filePath.isNullOrBlank() && wikiFileService.isPkmPath(File(filePath))
+
+    fun isPkmPage(page: Page): Boolean = isPkmPage(page.filePath)
+
+    /**
      * Hard-delete активной страницы, чей `.md` исчез с диска (шаг удаления full sync).
      * `false` — пропуск: soft-deleted страницы sync не трогает (их файлы в корзине `.trash`,
-     * очистка корзины — ручное действие, hard delete через API), либо по slug/пути ещё висит
-     * отложенный after-commit markdown write (create/update пишут файл после commit; concurrent
+     * очистка корзины — ручное действие, hard delete через API); PKM-страницы ([isPkmPage]) скан
+     * не видит by design — удалению по отсутствию в скане они не подлежат никогда; либо по slug/пути
+     * ещё висит отложенный after-commit markdown write (create/update пишут файл после commit; concurrent
      * reconcile не должен удалить строку в этом окне: строка в БД есть, файла ещё нет).
      */
     fun removeMissingPage(page: Page): Boolean {
         val slug = page.slug
         if (page.deletedAt != null) return false
+        if (isPkmPage(page)) {
+            log.info("Sync: skip remove for '{}'; PKM page lives under .pkm outside the scan", slug)
+            return false
+        }
         if (wikiFileService.hasPendingDiskWrite(slug) || wikiFileService.hasPendingDiskWritePath(page.filePath)) {
             log.info("Sync: skip remove for '{}'; markdown write still pending", slug)
             return false

@@ -2,7 +2,6 @@ package com.mdwiki.service.jobs
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.mdwiki.model.JobType
-import com.mdwiki.repository.PageRepository
 import com.mdwiki.service.SyncService
 import com.mdwiki.service.usecase.WikiSyncEngine
 import org.slf4j.LoggerFactory
@@ -14,7 +13,8 @@ import org.springframework.stereotype.Component
  * страниц без файла → вложения с диска → `tree-updated`), но по элементам, а не одной транзакцией.
  *
  * Элементы итерации — файлы контента (slug → файл, порядок по slug) и орфаны (активные страницы без
- * файла, порядок по slug); финализация (теги + вложения) — один завершающий шаг.
+ * файла, порядок по slug; PKM-страницы под `.pkm/` орфанами не считаются — их файлы скан исключает);
+ * финализация (теги + вложения) — один завершающий шаг.
  * `total = files + orphans + 1` фиксируется до цикла.
  *
  * Контракт (по образцу [ReindexAllJobHandler]):
@@ -44,7 +44,6 @@ import org.springframework.stereotype.Component
 class FullSyncJobHandler(
     private val syncService: SyncService,
     private val wikiSyncEngine: WikiSyncEngine,
-    private val pageRepository: PageRepository,
     private val mapper: ObjectMapper
 ) : JobHandler {
 
@@ -67,14 +66,16 @@ class FullSyncJobHandler(
             throw IllegalArgumentException("Job params must be a JSON object")
         }
 
-        // Скан диска и БД — только чтение, вне блокировок; total фиксируется до цикла
+        // Скан диска и БД — только чтение, вне блокировок; total фиксируется до цикла. Орфаны —
+        // активные страницы без файла в скане, кроме PKM-страниц (их файлы скан исключает by design —
+        // WikiSyncEngine.findOrphanSlugs; то же правило, что у монолитного fullSync).
         val files = wikiSyncEngine.collectSyncFiles() ?: run {
             // Корень контента отсутствовал (только что создан): как монолитный fullSync — ничего
             // не делать и, в частности, не считать все страницы орфанами.
             handle.result = result(total = 0, Counters(), attachmentsAdded = 0)
             return
         }
-        val orphans = pageRepository.findAllActiveSlugs().filter { it !in files }.sorted()
+        val orphans = wikiSyncEngine.findOrphanSlugs(files)
         val total = files.size + orphans.size + 1
         // Начальный heartbeat; false — воркер уже superseded: тихо выйти, finish сделает раннер
         if (!handle.progress(done = 0, total, currentItem = null)) return

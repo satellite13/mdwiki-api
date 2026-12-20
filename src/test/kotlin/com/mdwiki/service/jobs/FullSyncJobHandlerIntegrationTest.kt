@@ -12,6 +12,7 @@ import com.mdwiki.repository.PageRepository
 import com.mdwiki.service.FileWatcherService
 import com.mdwiki.service.JobService
 import com.mdwiki.service.PageMetadataService
+import com.mdwiki.service.SyncService
 import com.mdwiki.service.TreeEventsService
 import com.mdwiki.service.usecase.WikiSyncEngine
 import com.mdwiki.util.PersistentInstant
@@ -81,6 +82,7 @@ class FullSyncJobHandlerIntegrationTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var pages: PageRepository
+    @Autowired lateinit var syncService: SyncService
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
@@ -405,6 +407,42 @@ class FullSyncJobHandlerIntegrationTest {
         verify(engine, never()).syncSingleFile(any(), any())
         verify(engine, never()).removeMissingPage(any())
         verify(engine, never()).finalizeFullSync(any())
+    }
+
+    @Test
+    fun `PKM pages are never orphans - the job, the monolithic fullSync and reconcile all leave them alone`() {
+        // PKM-страницы owner-scoped: файл под content/.pkm/<ownerId>/… скан исключает by design, поэтому
+        // «нет в скане» для них — не орфанальность. До guards'а чужой контекст с другим content dir
+        // (общий Postgres в тестах) hard-делил их — корень флейка PkmUserDeletionIntegrationTest.
+        prefix = "fs-${UUID.randomUUID()}"
+        val ownerDir = Files.createDirectories(contentDir.resolve(".pkm").resolve(UUID.randomUUID().toString()).resolve("inbox"))
+        Files.writeString(ownerDir.resolve("$prefix-capture.md"), "# Capture\nbody")
+        // PKM-страница с файлом на диске (вне скана) и DB-only (файла нет вовсе)
+        pages.saveAndFlush(newOrphan("capture").apply { filePath = ownerDir.resolve("$prefix-capture.md").toString() })
+        pages.saveAndFlush(newOrphan("daily").apply { filePath = ownerDir.resolve("$prefix-daily.md").toString() })
+        newOrphan("gone")
+        write("a", "# A\nbody")
+        val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
+
+        runner.processDueNow()
+
+        val done = jobs.findById(job.id!!).orElseThrow()
+        assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
+        // total = 1 файл + 1 настоящий орфан + 1 финализация: PKM-страницы в множество орфанов не входят
+        assertThat(done.progressTotal).isEqualTo(3)
+        assertThat(done.progressDone).isEqualTo(3)
+        assertThat(done.lastCursor).isEqualTo("removals:$prefix-gone")
+        assertThat(done.result?.path("removed")?.asInt()).isEqualTo(1)
+        assertThat(pages.findBySlug("$prefix-gone")).isNull()
+        assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
+        assertThat(pages.findBySlug("$prefix-daily")).isNotNull()
+        verify(engine, never()).removeMissingPage(argThat<Page> { slug == "$prefix-capture" || slug == "$prefix-daily" })
+
+        // монолитный fullSync (POST /api/sync) и reconcile (watcher) — то же правило
+        assertThat(syncService.fullSync().removed).isZero()
+        assertThat(syncService.reconcileFromDisk().removed).isZero()
+        assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
+        assertThat(pages.findBySlug("$prefix-daily")).isNotNull()
     }
 
     @Test

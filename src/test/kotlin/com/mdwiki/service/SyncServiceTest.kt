@@ -268,6 +268,44 @@ class SyncServiceTest {
     }
 
     @Test
+    fun `fullSync never removes PKM pages - their files live under the pkm dir outside the scan`() {
+        // PKM-страницы owner-scoped: файл лежит под content/.pkm/<ownerId>/…, и скан исключает .pkm
+        // by design. «Нет в скане» для них — не орфанальность: иначе любой fullSync с другим content dir
+        // (общий Postgres в тестах — корень флейка PkmUserDeletionIntegrationTest) hard-делил бы их.
+        // Оба варианта: файл на диске есть (вне скана) и файла нет вовсе (DB-only).
+        val ownerId = UUID.randomUUID().toString()
+        val pkmDir = tempDir.resolve(".pkm").resolve(ownerId).resolve("inbox").toFile().apply { mkdirs() }
+        val pkmFile = File(pkmDir, "capture.md").apply { writeText("# Capture\nbody") }
+        val withFile = Page(id = UUID.randomUUID(), slug = "capture-1", title = "Capture", contentMd = "body")
+        withFile.filePath = pkmFile.absolutePath
+        val withoutFile = Page(id = UUID.randomUUID(), slug = "capture-2", title = "Capture 2")
+        withoutFile.filePath = tempDir.resolve(".pkm").resolve(ownerId).resolve("daily.md").toString()
+        val orphan = Page(id = UUID.randomUUID(), slug = "gone", title = "Gone")
+        orphan.filePath = tempDir.resolve("gone.md").toString()
+        mockPagedFindAll(listOf(withFile, withoutFile, orphan))
+
+        val result = syncService.fullSync()
+
+        // .pkm не сканируется → добавлений нет; удалён только настоящий орфан
+        assertEquals(0, result.added)
+        assertEquals(1, result.removed)
+        verify(pageRepository).delete(orphan)
+        verify(pageRepository, never()).delete(argThat<Page> { slug.startsWith("capture-") })
+    }
+
+    @Test
+    fun `reconcileFromDisk never removes PKM pages either`() {
+        val pkmPage = Page(id = UUID.randomUUID(), slug = "capture", title = "Capture")
+        pkmPage.filePath = tempDir.resolve(".pkm").resolve(UUID.randomUUID().toString()).resolve("capture.md").toString()
+        mockPagedFindAll(listOf(pkmPage))
+
+        val result = syncService.reconcileFromDisk()
+
+        assertEquals(0, result.removed)
+        verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    @Test
     fun `fullSync skips removal while after-commit markdown write is pending`() {
         val page = Page(id = UUID.randomUUID(), slug = "pending-write", title = "Pending")
         page.filePath = tempDir.resolve("pending-write.md").toString()
