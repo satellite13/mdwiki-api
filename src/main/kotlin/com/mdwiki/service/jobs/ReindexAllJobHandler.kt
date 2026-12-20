@@ -24,6 +24,8 @@ import java.util.UUID
  * - resumable: курсор — UUID последней обработанной страницы (`jobs.last_cursor`, компактный
  *   формат ≤512 симв.); после recovery попытка продолжает с `id > cursor`, страницы до курсора
  *   не переиндексируются (updateCursor — после каждой атомарной порции = одной страницы);
+ *   прогресс и result attempt-скоупеды: они описывают только текущую попытку (см. комментарий
+ *   к result ниже);
  * - взаимоисключение «один RUNNING на type» даёт claimNext (advisory-лок): handler НЕ берёт
  *   `SyncService.wikiSyncLock` и не держит долгих advisory-локов — watcher диска не замирает
  *   на минуты reindex;
@@ -72,7 +74,12 @@ class ReindexAllJobHandler(
             }
         }
 
-        // Компактный результат, совместимый с SyncService.ReindexResult(total, reindexed, failed)
+        // Прогресс (done/failed выше) и этот result — attempt-скоупед: reindexed = проиндексировано
+        // в ТЕКУЩЕЙ попытке, а не SyncService.ReindexResult за один прогон. После recovery попытка
+        // стартует с курсора: страницы до него уже проиндексированы в прошлой попытке (их чанки
+        // остались), поэтому полный итог за все попытки здесь не агрегируется — он виден только
+        // сложением результатов попыток.
+        // Формат совместим с SyncService.ReindexResult(total, reindexed, failed)
         handle.result = mapper.createObjectNode()
             .put("total", total)
             .put("reindexed", done - failed)

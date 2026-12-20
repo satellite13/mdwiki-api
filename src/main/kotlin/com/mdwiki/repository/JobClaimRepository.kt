@@ -3,6 +3,8 @@ package com.mdwiki.repository
 import com.mdwiki.model.JobStatus
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.stereotype.Repository
+import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.support.TransactionTemplate
 import java.sql.Timestamp
 import java.time.Instant
 import java.util.UUID
@@ -21,7 +23,16 @@ import java.util.UUID
  * lease относительно `claim`-запросов других воркеров.
  */
 @Repository
-class JobClaimRepository(private val jdbc: JdbcTemplate) {
+class JobClaimRepository(
+    private val jdbc: JdbcTemplate,
+    transactionManager: PlatformTransactionManager
+) {
+    /**
+     * Claim и post-claim re-check обязаны быть одной tx — [claimNext] сам гарантирует это:
+     * REQUIRED присоединяется к claim-tx вызывателя ([com.mdwiki.service.jobs.JobRunner],
+     * тесты с TransactionTemplate) или открывает собственную короткую.
+     */
+    private val claimTransaction = TransactionTemplate(transactionManager)
 
     /** Данные одной попытки из `RETURNING *` claim'а; [type] — сырое имя типа (может не иметь handler'а). */
     data class ClaimedJob(
@@ -35,44 +46,71 @@ class JobClaimRepository(private val jdbc: JdbcTemplate) {
     /**
      * Единственная точка инкремента `attempt`: QUEUED или RUNNING с истёкшим lease → RUNNING
      * с новым lease от часов БД, `attempt = attempt + 1` возвращается как fencing-токен.
-     * Взаимоисключение по типу (один RUNNING на type): NOT EXISTS видит только закоммиченные
-     * данные, поэтому перекрывающиеся claim-tx считали бы друг друга ещё незакоммиченным
-     * RUNNING как QUEUED (commit-window гонка → два RUNNING одного type). Окно закрывает
-     * `pg_try_advisory_xact_lock` по type: try-lock не блокирует и держится до конца короткой
-     * claim-tx — конкурент того же type получает пустой результат (а не «второй» RUNNING),
-     * другой type не задерживается; после коммита NOT EXISTS видит закоммиченный RUNNING.
-     * FOR UPDATE окно не закрывает — блокирует конкретные строки, а конкурент ищет среди
-     * других строк; конкуренты на одной строке расходятся через FOR UPDATE SKIP LOCKED.
-     * `attempt > maxAttempts` не claim'ится: такие задачи завершает recovery ([requeueExpired]).
+     * Взаимоисключение по типу (один RUNNING на type) держат два слоя:
+     *
+     * 1. `pg_try_advisory_xact_lock` по type: try-lock «живой» (не из снапшота стейтмента) и
+     *    держится до конца claim-tx — конкурент, чей стейтмент целиком попал в окно, получает
+     *    пустой результат (а не «второй» RUNNING), другой type не задерживается. FOR UPDATE
+     *    окно не закрывает — блокирует конкретные строки, а конкурент ищет среди других строк;
+     *    конкуренты на одной строке расходятся через FOR UPDATE SKIP LOCKED.
+     * 2. Post-claim re-check свежим стейтментом той же tx. Остаточное окно advisory-лока:
+     *    claim-стейтмент конкурента B, зашедший ДО коммита победителя A (RUNNING в его снапшоте
+     *    ещё невидим) и растянувшийся через коммит A, проходит NOT EXISTS по устаревшему
+     *    снапшоту и получает advisory-лок после освобождения (ловилось overlap-тестом —
+     *    два RUNNING одного type). READ COMMITTED даёт каждому новому стейтменту tx новый
+     *    снапшот, поэтому повторный `NOT EXISTS` после claim-UPDATE видит закоммиченный
+     *    RUNNING конкурента: нарушение → [IllegalStateException], tx с claim'ом откатывается —
+     *    задача остаётся QUEUED, воркер ретранится на следующем poll.
+     *
+     * Claim и re-check — одна tx ([claimTransaction]): атомарность не зависит от дисциплины
+     * вызывателя. `attempt > maxAttempts` не claim'ится: такие задачи завершает recovery
+     * ([requeueExpired]).
      */
-    fun claimNext(leaseSeconds: Long, maxAttempts: Int): ClaimedJob? = jdbc.query(
-        """
-        UPDATE jobs
-        SET status = 'RUNNING', started_at = now(), attempt = attempt + 1,
-            lease_until = now() + make_interval(secs => ?)
-        WHERE id = (
-          SELECT id FROM jobs j
-          WHERE (j.status = 'QUEUED' OR (j.status = 'RUNNING' AND j.lease_until < now()))
-            AND j.attempt <= ?
-            AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.type = j.type AND r.status = 'RUNNING' AND r.id <> j.id)
-            AND pg_try_advisory_xact_lock(hashtextextended(j.type, 0))
-          ORDER BY j.created_at, j.id
-          FOR UPDATE SKIP LOCKED
-          LIMIT 1
-        )
-        RETURNING *
-        """.trimIndent(),
-        { rs, _ -> ClaimedJob(
-            rs.getObject("id", UUID::class.java),
-            rs.getString("type"),
-            rs.getInt("attempt"),
-            rs.getString("params"),
-            rs.getString("last_cursor")
-        ) },
-        // make_interval(secs => int4) — биндим Int, чтобы тип параметра совпал с сигнатурой функции
-        leaseSeconds.toInt(),
-        maxAttempts
-    ).firstOrNull()
+    fun claimNext(leaseSeconds: Long, maxAttempts: Int): ClaimedJob? = claimTransaction.execute {
+        val claimed = jdbc.query(
+            """
+            UPDATE jobs
+            SET status = 'RUNNING', started_at = now(), attempt = attempt + 1,
+                lease_until = now() + make_interval(secs => ?)
+            WHERE id = (
+              SELECT id FROM jobs j
+              WHERE (j.status = 'QUEUED' OR (j.status = 'RUNNING' AND j.lease_until < now()))
+                AND j.attempt <= ?
+                AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.type = j.type AND r.status = 'RUNNING' AND r.id <> j.id)
+                AND pg_try_advisory_xact_lock(hashtextextended(j.type, 0))
+              ORDER BY j.created_at, j.id
+              FOR UPDATE SKIP LOCKED
+              LIMIT 1
+            )
+            RETURNING *
+            """.trimIndent(),
+            { rs, _ -> ClaimedJob(
+                rs.getObject("id", UUID::class.java),
+                rs.getString("type"),
+                rs.getInt("attempt"),
+                rs.getString("params"),
+                rs.getString("last_cursor")
+            ) },
+            // make_interval(secs => int4) — биндим Int, чтобы тип параметра совпал с сигнатурой функции
+            leaseSeconds.toInt(),
+            maxAttempts
+        ).firstOrNull() ?: return@execute null
+
+        // Свежий стейтмент = свежий снапшот: чужой RUNNING того же type, закоммиченный после
+        // снапшота claim-стейтмента, здесь виден — вторых RUNNING одного type не остаётся
+        val concurrentRunning = jdbc.queryForObject(
+            "SELECT count(*) FROM jobs WHERE status = 'RUNNING' AND type = ? AND id <> ?",
+            Int::class.java,
+            claimed.type, claimed.id
+        ) ?: 0
+        if (concurrentRunning > 0) {
+            throw IllegalStateException(
+                "Claim of job ${claimed.id} (type ${claimed.type}) rolled back: " +
+                    "a concurrent RUNNING job of the same type committed inside the claim window"
+            )
+        }
+        claimed
+    }
 
     /**
      * Startup-recovery: возвращает RUNNING с истёкшим lease в работу или в терминальный статус,

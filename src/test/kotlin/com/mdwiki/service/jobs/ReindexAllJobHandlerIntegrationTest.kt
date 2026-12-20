@@ -22,22 +22,29 @@ import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.transaction.PlatformTransactionManager
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /**
  * [ReindexAllJobHandler] против реальной БД: happy path, отмена между страницами, resume по
- * курсору после «падения» воркера, per-item errors и контракт params.
+ * курсору после «падения» воркера, per-item errors (включая cap) и контракт params.
  *
  * [EmbeddingProvider] мокается ([MockitoBean]), RagService и реальный ChunkingService остаются
  * настоящими — page_chunks действительно заполняются. Счётчик вызовов индексации ведётся по
  * первой строке текста эмбеддинга (RagDocumentText ставит title страницы первым — это ключ
- * [embedCallsByTitle]). Задержкой эмбеддинга эмулируется медленная индексация для cancel-теста.
+ * [embedCallsByTitle]). Отмена синхронизируется latch'ем на N-м вызове эмбеддинга: воркер
+ * замирает внутри индексации, пока cancel_requested не закоммичен, — окно гарантировано,
+ * а не таймингом задержек.
  *
- * Контекстный runner не стартует (глобально `MDWIKI_JOBS_STARTUP_ENABLED=false`); каждый тест
- * водит выделенный [JobRunner] с реальным handler-бином через processDueNow()/recovery().
+ * Пул явно расширен до 4 (как в JobClaimOverlapIntegrationTest): build.gradle.kts ставит
+ * env pool-size=1, а cancel-тест держит worker'а внутри indexPage-транзакции (соединение занято),
+ * пока тестовый поток коммитит отмену — при одном connection'е это дедлок на пуле.
+ * Inline-свойства @SpringBootTest приоритетнее env. Контекстный runner не стартует
+ * (глобально `MDWIKI_JOBS_STARTUP_ENABLED=false`); каждый тест водит выделенный [JobRunner]
+ * с реальным handler-бином через processDueNow()/recovery().
  */
-@SpringBootTest
+@SpringBootTest(properties = ["spring.datasource.hikari.maximum-pool-size=4"])
 class ReindexAllJobHandlerIntegrationTest {
     @Autowired lateinit var handler: ReindexAllJobHandler
     @Autowired lateinit var claims: JobClaimRepository
@@ -104,36 +111,60 @@ class ReindexAllJobHandlerIntegrationTest {
 
     @Test
     fun `cancel between pages stops the run - processed pages are recorded in cursor and chunks`() {
-        mockEmbedding { Thread.sleep(EMBED_DELAY_MS) }
+        // Отмена детерминирована latch'ем, а не таймингом: воркер замирает на эмбеддинге страницы
+        // CANCEL_AT_PAGE, пока cancel_requested не закоммичен, — следующий checkCancelled обязан
+        // его увидеть, окно «после последнего checkCancelled» исключено.
+        val cancelAtPage = 2
+        val indexingPageN = CountDownLatch(1)
+        val cancelCommitted = CountDownLatch(1)
+        var embedCalls = 0
+        whenever(embeddingProvider.embed(any<List<String>>())).thenAnswer { invocation ->
+            @Suppress("UNCHECKED_CAST")
+            val texts = invocation.getArgument(0) as List<String>
+            texts.forEach { text -> embedCallsByTitle.merge(text.substringBefore('\n'), 1, Int::plus) }
+            embedCalls++
+            if (embedCalls == cancelAtPage) {
+                indexingPageN.countDown()
+                cancelCommitted.await(10, TimeUnit.SECONDS)
+            }
+            texts.map { FloatArray(embeddingDimension) { 0.01f } }
+        }
         repeat(4) { index -> newPage("Cancel Page $index") }
         val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
 
         val worker = thread(start = true) { runner.processDueNow() }
         try {
             await { statusOf(job.id!!) == JobStatus.RUNNING }
-            await { progressDoneOf(job.id!!) >= 1 }
+            assertThat(indexingPageN.await(10, TimeUnit.SECONDS)).isTrue()
             service.requestCancel(job.id!!, "alice", isAdmin = false)
+            // requestCancel транзакционен: флаг закоммичен до возврата — можно отпускать воркера
+            cancelCommitted.countDown()
             await { statusOf(job.id!!) == JobStatus.CANCELLED }
         } finally {
+            // страховка: не оставить worker'а ждать latch'а при падении assert'а до countDown
+            cancelCommitted.countDown()
             worker.join(TimeUnit.SECONDS.toMillis(10))
         }
 
         val cancelled = jobs.findById(job.id!!).orElseThrow()
-        val done = cancelled.progressDone
-        // cancel приземлился посреди прогона: часть страниц обработана, но не все
-        assertThat(done).isBetween(1, 3)
+        assertThat(cancelled.status).isEqualTo(JobStatus.CANCELLED)
+        // cancel приземлился ровно на границе CANCEL_AT_PAGE|+1: обе страницы обработаны, дальше — ни одна
+        assertThat(cancelled.progressDone).isEqualTo(cancelAtPage)
         assertThat(cancelled.progressTotal).isEqualTo(4)
+        assertThat(cancelled.progressFailed).isEqualTo(0)
         assertThat(cancelled.cancelRequested).isTrue()
         assertThat(cancelled.leaseUntil).isNull()
         // курсор = последняя проиндексированная страница: resume не переиндексирует уже готовые
         val orderedIds = activeIdsInDbOrder()
-        assertThat(cancelled.lastCursor).isEqualTo(orderedIds[done - 1].toString())
+        assertThat(cancelled.lastCursor).isEqualTo(orderedIds[cancelAtPage - 1].toString())
         // CANCELLED-результат раннера: {cancelledAt: {done, total}}
-        assertThat(cancelled.result?.path("cancelledAt")?.path("done")?.asInt()).isEqualTo(done)
+        assertThat(cancelled.result?.path("cancelledAt")?.path("done")?.asInt()).isEqualTo(cancelAtPage)
         assertThat(cancelled.result?.path("cancelledAt")?.path("total")?.asInt()).isEqualTo(4)
         // обработанные страницы имеют чанки, необработанные — нет
-        orderedIds.take(done).forEach { assertThat(chunkCount(it)).isEqualTo(1) }
-        orderedIds.drop(done).forEach { assertThat(chunkCount(it)).isEqualTo(0) }
+        orderedIds.take(cancelAtPage).forEach { assertThat(chunkCount(it)).isEqualTo(1) }
+        orderedIds.drop(cancelAtPage).forEach { assertThat(chunkCount(it)).isEqualTo(0) }
+        assertThat(embedCallsByTitle).hasSize(cancelAtPage)
+        assertThat(embedCallsByTitle.values).containsOnly(1)
     }
 
     @Test
@@ -220,6 +251,35 @@ class ReindexAllJobHandlerIntegrationTest {
     }
 
     @Test
+    fun `per-item errors cap at 50 while every failure stays in progress and result`() {
+        // каждая страница падает на эмбеддинге: indexPage ретраит без задержек и бросает,
+        // handler ловит, продолжает и держит cap массива per_item_errors (контракт 5 этапа 3)
+        whenever(embeddingProvider.embed(any<List<String>>()))
+            .thenThrow(IllegalStateException("embedding provider down"))
+        repeat(60) { index -> newPage("Cap Page $index") }
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+
+        runner.processDueNow()
+
+        val done = jobs.findById(job.id!!).orElseThrow()
+        assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
+        // счётчики учитывают ВСЕ 60 провалов, хотя массив ошибок остановлен на cap'е
+        assertThat(done.progressDone).isEqualTo(60)
+        assertThat(done.progressFailed).isEqualTo(60)
+        assertThat(done.result?.path("total")?.asInt()).isEqualTo(60)
+        assertThat(done.result?.path("reindexed")?.asInt()).isEqualTo(0)
+        assertThat(done.result?.path("failed")?.asInt()).isEqualTo(60)
+        assertThat(done.error).isNull()
+        assertThat(done.perItemErrors).hasSize(50)
+        // записаны первые 50 страниц в порядке обработки (id), остальные — за cap'ом
+        val processedSlugs =
+            jdbc.queryForList("select slug from pages where deleted_at is null order by id", String::class.java)
+        assertThat(done.perItemErrors.map { it.path("item").asText() }).isEqualTo(processedSlugs.take(50))
+        // ни одна страница не проиндексирована
+        assertThat(jdbc.queryForObject("select count(*) from page_chunks", Long::class.java)).isEqualTo(0)
+    }
+
+    @Test
     fun `non-object params fail the job before any write`() {
         // params пишутся в БД напрямую: JSON-массив вместо объекта (битый JSON уже ловит readTree раннера)
         val id = UUID.randomUUID()
@@ -239,11 +299,10 @@ class ReindexAllJobHandlerIntegrationTest {
 
     // ---- helpers ----
 
-    private fun mockEmbedding(extra: (List<String>) -> Unit = {}) {
+    private fun mockEmbedding() {
         whenever(embeddingProvider.embed(any<List<String>>())).thenAnswer { invocation ->
             @Suppress("UNCHECKED_CAST")
             val texts = invocation.getArgument(0) as List<String>
-            extra(texts)
             texts.forEach { text -> embedCallsByTitle.merge(text.substringBefore('\n'), 1, Int::plus) }
             texts.map { FloatArray(embeddingDimension) { 0.01f } }
         }
@@ -270,9 +329,6 @@ class ReindexAllJobHandlerIntegrationTest {
     private fun statusOf(id: UUID): JobStatus =
         JobStatus.valueOf(requireNotNull(jdbc.queryForObject("select status from jobs where id = ?", String::class.java, id)))
 
-    private fun progressDoneOf(id: UUID): Int =
-        jdbc.queryForObject("select progress_done from jobs where id = ?", Int::class.java, id)!!
-
     private fun embeddingDimension(): Int = jdbc.queryForObject(
         """
         SELECT a.atttypmod
@@ -293,10 +349,5 @@ class ReindexAllJobHandlerIntegrationTest {
             Thread.sleep(20)
         }
         assertThat(condition()).isTrue()
-    }
-
-    private companion object {
-        /** Задержка эмбеддинга в cancel-тесте: делает окно между страницами стабильным. */
-        const val EMBED_DELAY_MS = 150L
     }
 }

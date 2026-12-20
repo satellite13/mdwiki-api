@@ -14,7 +14,9 @@ import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 
 /**
@@ -23,13 +25,20 @@ import java.util.concurrent.TimeUnit
  *
  * `NOT EXISTS (running same type)` видит только закоммиченные данные: два перекрывающихся
  * claim-контекста считали бы друг друга ещё незакоммиченным RUNNING как QUEUED (коммит-окно
- * гонки → два RUNNING одного type). Окно закрывает `pg_try_advisory_xact_lock(hashtext(type))`,
- * который держится до конца короткой claim-тx.
+ * гонки → два RUNNING одного type). Окно закрывают два слоя:
+ * - `pg_try_advisory_xact_lock(hashtext(type))`, который держится до конца короткой claim-тx —
+ *   конкурент внутри окна получает null;
+ * - post-claim re-check в [JobClaimRepository.claimNext]: claim-стейтмент конкурента, зашедший
+ *   до коммита победителя и растянувшийся через него, проходит NOT EXISTS по устаревшему
+ *   снапшоту (READ COMMITTED) и уносит второй claim — re-check свежим стейтментом той же tx
+ *   видит закоммиченный RUNNING конкурента и откатывает claim ([IllegalStateException] из
+ *   claim-тx). Для инварианта «ровно один RUNNING» это эквивалентно null: у теста допустимы
+ *   оба исхода конкурента — честный null или откат re-check'ом (см. [claimOf]).
  *
  * Данный тест пинит именно окно, а не только инвариант (в отличие от сценария «первый RUNNING,
  * потом второй claim» из JobRunnerIntegrationTest): воркер A после claim'а сознательно держит
  * транзакцию открытой 15 мс (advisory-лок + незакоммиченный RUNNING), конкурент B заходит в
- * claim внутри этого окна — без advisory-лока он увидел бы job2 QUEUED и унёс бы второй claim.
+ * claim внутри этого окна — без этих слоёв он увидел бы job2 QUEUED и унёс бы второй claim.
  *
  * Пул явно расширен до 4 (как в JobCancelVsClaimRaceIntegrationTest): build.gradle.kts ставит
  * env pool-size=1, и при одном connection'е потоки сериализовались бы на пуле — A успевал бы
@@ -83,16 +92,21 @@ class JobClaimOverlapIntegrationTest {
                 }
 
                 start.countDown()
-                val a = claimA.get(30, TimeUnit.SECONDS)
-                val b = claimB.get(30, TimeUnit.SECONDS)
+                val a = claimOf(claimA, iteration)
+                val b = claimOf(claimB, iteration)
 
                 // ровно один claim: конкурент внутри окна получает null (advisory-лок),
-                // после коммита — тоже null (NOT EXISTS видит закоммиченный RUNNING)
+                // после коммита — тоже null (NOT EXISTS видит закоммиченный RUNNING), а
+                // стейтмент, растянувшийся через окно, откатывается re-check'ом (см. claimOf)
                 val claimed = listOfNotNull(a, b)
                 assertThat(claimed).`as`("iteration %s: jobs %s/%s", iteration, first, second).hasSize(1)
                 val winner = claimed.single()
                 assertThat(winner.attempt).isEqualTo(1)
                 assertThat(winner.id).isIn(first, second)
+                // победившая строка действительно RUNNING — второй RUNNING того же type не появился
+                val winnerRow = jdbc.queryForMap("select status, attempt from jobs where id = ?", winner.id)
+                assertThat(winnerRow["status"]).`as`("iteration %s: winner row", iteration).isEqualTo("RUNNING")
+                assertThat(winnerRow["attempt"]).isEqualTo(1)
 
                 val loserId = if (winner.id == first) second else first
                 val row = jdbc.queryForMap("select status, attempt from jobs where id = ?", loserId)
@@ -108,8 +122,21 @@ class JobClaimOverlapIntegrationTest {
         }
     }
 
+    /** Результат claim'а конкурента: null — честный пустой результат либо откат re-check'ом (окно). */
+    private fun claimOf(future: Future<JobClaimRepository.ClaimedJob?>, iteration: Int): JobClaimRepository.ClaimedJob? =
+        try {
+            future.get(30, TimeUnit.SECONDS)
+        } catch (error: ExecutionException) {
+            // re-check поймал коммит-окно и откатил claim ([IllegalStateException] из claimNext):
+            // задача осталась QUEUED — для инварианта это эквивалентно пустому результату
+            assertThat(error.cause)
+                .`as`("iteration %s: claim failed for an unexpected reason", iteration)
+                .isInstanceOf(IllegalStateException::class.java)
+            null
+        }
+
     private companion object {
-        const val ITERATIONS = 25
+        const val ITERATIONS = 50
         /** Длительность коммит-окна первого воркера, мс: конкурент успевает зайти в claim внутри окна. */
         const val WINDOW_MS = 15L
     }

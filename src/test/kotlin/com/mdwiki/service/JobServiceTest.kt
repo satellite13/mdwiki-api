@@ -104,6 +104,17 @@ class JobServiceTest {
     }
 
     @Test
+    fun `list caps limit above 200 at 200`() {
+        // окно 1..200 держит coerceIn в JobService.list; нижняя граница (limit=0 → 1) пиннута
+        // в `list returns only own jobs…`, здесь — верхняя: 300 не доходит до PageRequest как есть
+        repeat(201) {
+            jdbc.update("insert into jobs(id, type, owner_username) values (?, 'REINDEX_ALL', 'alice')", UUID.randomUUID())
+        }
+
+        assertThat(service.list("alice", isAdmin = false, limit = 300)).hasSize(200)
+    }
+
+    @Test
     fun `list breaks created_at ties by id descending`() {
         // fixed ids: PostgreSQL compares uuid as unsigned bytes, whereas UUID.compareTo is signed on the
         // most significant half — a Java-side sort of random ids would disagree with the database.

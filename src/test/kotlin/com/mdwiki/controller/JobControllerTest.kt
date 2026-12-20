@@ -12,6 +12,8 @@ import com.mdwiki.service.JobService
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.isNull
+import org.mockito.kotlin.verify
 import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
 import org.springframework.beans.factory.annotation.Autowired
@@ -59,6 +61,39 @@ class JobControllerTest {
             jsonPath("$.type") { value("REINDEX_ALL") }
             jsonPath("$.status") { value("QUEUED") }
         }
+    }
+
+    @Test
+    @WithMockUser(username = "admin", roles = ["ADMIN"])
+    fun `POST jobs passes request params through to jobService create`() {
+        whenever(jobService.create(eq(JobType.REINDEX_ALL), eq(mapOf("source" to "wiki", "dryRun" to true)), eq("admin")))
+            .thenReturn(Job(id = jobId, type = JobType.REINDEX_ALL, ownerUsername = "admin"))
+        whenever(jobService.get(eq(jobId), eq("admin"), eq(true))).thenReturn(jobResponse(jobId, JobStatus.QUEUED))
+
+        mockMvc.post("/api/jobs") {
+            contentType = MediaType.APPLICATION_JSON
+            content = """{"type": "REINDEX_ALL", "params": {"source": "wiki", "dryRun": true}}"""
+        }.andExpect {
+            status { isAccepted() }
+        }
+
+        // passthrough: контроллер передаёт ровно ту карту params, что пришла в POST
+        verify(jobService).create(eq(JobType.REINDEX_ALL), eq(mapOf("source" to "wiki", "dryRun" to true)), eq("admin"))
+    }
+
+    @Test
+    @WithMockUser(username = "user", roles = ["READER"])
+    fun `GET jobs list passes limit through to the service verbatim`() {
+        whenever(jobService.list(eq("user"), eq(false), isNull(), eq(1))).thenReturn(emptyList())
+        whenever(jobService.list(eq("user"), eq(false), isNull(), eq(201))).thenReturn(emptyList())
+
+        mockMvc.get("/api/jobs?limit=1").andExpect { status { isOk() } }
+        mockMvc.get("/api/jobs?limit=201").andExpect { status { isOk() } }
+
+        // граница limit=1 и за верхней границей (201): контроллер не режет limit сам —
+        // окно 1..200 держит JobService.list через coerceIn (пиннуто в JobServiceTest)
+        verify(jobService).list(eq("user"), eq(false), isNull(), eq(1))
+        verify(jobService).list(eq("user"), eq(false), isNull(), eq(201))
     }
 
     @Test
