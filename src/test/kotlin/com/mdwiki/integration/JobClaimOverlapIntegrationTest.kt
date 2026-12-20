@@ -128,10 +128,15 @@ class JobClaimOverlapIntegrationTest {
             future.get(30, TimeUnit.SECONDS)
         } catch (error: ExecutionException) {
             // re-check поймал коммит-окно и откатил claim ([IllegalStateException] из claimNext):
-            // задача осталась QUEUED — для инварианта это эквивалентно пустому результату
-            assertThat(error.cause)
-                .`as`("iteration %s: claim failed for an unexpected reason", iteration)
-                .isInstanceOf(IllegalStateException::class.java)
+            // задача осталась QUEUED — для инварианта это эквивалентно пустому результату.
+            // ISE ищем по всей cause-цепочке: @Repository-прокси JobClaimRepository
+            // (PersistenceExceptionTranslationInterceptor + JPA-диалект) транслирует сырой ISE из claim-tx
+            // в InvalidDataAccessApiUsageException, сохраняя сообщение и кладя ISE в cause
+            // (EntityManagerFactoryUtils.convertJpaAccessExceptionIfPossible) — поэтому isInstanceOf
+            // на error.cause падал на обёртке.
+            assertThat(generateSequence(error.cause) { it.cause }.any { it is IllegalStateException })
+                .`as`("iteration %s: claim failed for an unexpected reason: %s", iteration, error.cause)
+                .isTrue
             null
         }
 
