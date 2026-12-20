@@ -47,6 +47,7 @@ class WikiJobToolsTest {
 
     private val jobService: JobService = mock()
     private val reindex = WikiReindexAllTool(jobService)
+    private val syncFull = WikiSyncFullTool(jobService)
     private val statusTool = WikiJobStatusTool(jobService)
     private val waitTool = WikiJobWaitTool(jobService)
     private val cancelTool = WikiJobCancelTool(jobService)
@@ -127,6 +128,71 @@ class WikiJobToolsTest {
 
         assertThat(result).containsEntry("waited", false).containsEntry("status", "SUCCEEDED")
         assertThat(result["progress"]).isEqualTo(mapOf("total" to 2, "done" to 2, "failed" to 0))
+        verify(jobService, times(2)).get(eq(jobId), eq("alice"), eq(true))
+    }
+
+    // ---- wiki_sync_full: тот же контракт, тип FULL_SYNC ----
+
+    @Test
+    fun `wiki_sync_full creates FULL_SYNC job and returns jobId with QUEUED status`() {
+        whenever(jobService.create(eq(JobType.FULL_SYNC), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.FULL_SYNC, ownerUsername = "alice"))
+
+        val result = syncFull.syncFull(waitTimeoutSec = null)
+
+        assertThat(result).containsEntry("jobId", jobId.toString()).containsEntry("status", "QUEUED")
+        verify(jobService).create(JobType.FULL_SYNC, emptyMap(), "alice")
+        // default waitTimeoutSec=0 — ожидания нет, get не вызывается
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `wiki_sync_full passes params through to JobService verbatim`() {
+        whenever(jobService.create(eq(JobType.FULL_SYNC), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.FULL_SYNC, ownerUsername = "alice"))
+
+        val params = mapOf<String, Any?>("future-key" to "value")
+        val result = syncFull.syncFull(waitTimeoutSec = null, params = params)
+
+        assertThat(result).containsEntry("jobId", jobId.toString()).containsEntry("status", "QUEUED")
+        verify(jobService).create(JobType.FULL_SYNC, params, "alice")
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `wiki_sync_full for non-admin is an MCP error and never creates a job`() {
+        SecurityContextHolder.getContext().authentication =
+            TestingAuthenticationToken("bob", "n/a", "ROLE_EDITOR")
+
+        assertThatThrownBy { syncFull.syncFull(null) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("ADMIN")
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
+    fun `wiki_sync_full rejects waitTimeoutSec outside 0-120`() {
+        assertThatThrownBy { syncFull.syncFull(waitTimeoutSec = -1) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        assertThatThrownBy { syncFull.syncFull(waitTimeoutSec = 121) }
+            .isInstanceOf(IllegalArgumentException::class.java)
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
+    fun `wiki_sync_full with waitTimeoutSec polls to terminal status and reports waited=false`() {
+        whenever(jobService.create(eq(JobType.FULL_SYNC), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.FULL_SYNC, ownerUsername = "alice"))
+        whenever(jobService.get(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(
+                jobResponse(jobId, JobStatus.RUNNING, progress = JobProgress(5, 2, 0), currentItem = "b.md", type = JobType.FULL_SYNC),
+                jobResponse(jobId, JobStatus.SUCCEEDED, progress = JobProgress(5, 5, 0), type = JobType.FULL_SYNC)
+            )
+
+        val result = syncFull.syncFull(waitTimeoutSec = 5)
+
+        assertThat(result).containsEntry("waited", false).containsEntry("status", "SUCCEEDED").containsEntry("type", "FULL_SYNC")
+        assertThat(result["progress"]).isEqualTo(mapOf("total" to 5, "done" to 5, "failed" to 0))
         verify(jobService, times(2)).get(eq(jobId), eq("alice"), eq(true))
     }
 
@@ -337,10 +403,11 @@ class WikiJobToolsTest {
         currentItem: String? = null,
         error: String? = null,
         perItemErrors: List<JobPerItemError>? = null,
-        finishedAt: Instant? = null
+        finishedAt: Instant? = null,
+        type: JobType = JobType.REINDEX_ALL
     ) = JobResponse(
         id = id,
-        type = JobType.REINDEX_ALL,
+        type = type,
         status = status,
         cancelRequested = cancelRequested,
         ownerUsername = "alice",

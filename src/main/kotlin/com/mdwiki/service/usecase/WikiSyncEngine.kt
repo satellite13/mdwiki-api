@@ -22,6 +22,8 @@ import org.slf4j.LoggerFactory
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.SortedMap
+import java.util.TreeMap
 import org.springframework.data.domain.PageRequest
 import org.springframework.stereotype.Component
 
@@ -46,38 +48,14 @@ class WikiSyncEngine(
         private const val REPLACEMENT_CHAR = '�'
     }
 
-    private enum class UpsertOutcome { ADDED, UPDATED, UNCHANGED }
+    /** Исход upsert страницы из `.md`-файла: счётчики full sync (монолитного и durable-job). */
+    enum class UpsertOutcome { ADDED, UPDATED, UNCHANGED }
 
     fun fullSync(): SyncService.SyncResult {
         val startedAt = System.nanoTime()
+        val filesBySlug = collectSyncFiles() ?: return SyncService.SyncResult(0, 0, 0)
         val contentDir = File(wikiProperties.contentDir)
-        if (!contentDir.exists()) {
-            contentDir.mkdirs()
-            return SyncService.SyncResult(0, 0, 0)
-        }
-
-        val mdFiles = collectMarkdownFiles(contentDir)
-        if (log.isDebugEnabled) {
-            log.debug("Sync: walked {} .md files under {}", mdFiles.size, contentDir.absolutePath)
-        }
         val existingBySlug = loadExistingBySlugForFullSync()
-        val filesBySlug = linkedMapOf<String, File>()
-        for (file in mdFiles) {
-            val slug = file.nameWithoutExtension
-            if (isSuspiciousFilesystemSlug(slug)) {
-                log.warn("Sync: skipping suspicious slug '{}' from file '{}'", slug, file.absolutePath)
-                continue
-            }
-            val existing = filesBySlug.putIfAbsent(slug, file)
-            if (existing != null && existing.absolutePath != file.absolutePath) {
-                log.warn(
-                    "Sync: duplicate slug '{}' detected; keeping '{}' and ignoring '{}'",
-                    slug,
-                    existing.absolutePath,
-                    file.absolutePath
-                )
-            }
-        }
 
         var added = 0
         var updated = 0
@@ -94,26 +72,7 @@ class WikiSyncEngine(
         }
 
         for ((slug, page) in existingBySlug) {
-            // Soft-deleted страницы sync не трогает: их файлы в корзине (.trash),
-            // а очистка корзины — ручное действие (hard delete через API).
-            if (slug !in filesBySlug && page.deletedAt == null) {
-                // create/update schedules the markdown write afterCommit; a concurrent reconcile
-                // must not hard-delete the row in that window (DB row exists, file not yet).
-                if (wikiFileService.hasPendingDiskWrite(slug) ||
-                    wikiFileService.hasPendingDiskWritePath(page.filePath)
-                ) {
-                    log.info("Sync: skip remove for '{}'; markdown write still pending", slug)
-                    continue
-                }
-                pageMetadataService.deleteSourceLinks(page)
-                // Без detach входящих ссылок FK fk_links_target блокирует удаление.
-                pageMetadataService.detachIncomingLinks(page)
-                attachmentService.deleteAllForPage(page.id!!)
-                ragService.deletePageChunks(page.id!!)
-                pageRepository.delete(page)
-                removed++
-                log.info("Sync: removed page '$slug'")
-            }
+            if (slug !in filesBySlug && removeMissingPage(page)) removed++
         }
 
         if (removed > 0) {
@@ -131,17 +90,96 @@ class WikiSyncEngine(
         return result
     }
 
-    fun syncSingleFile(file: File) {
+    /**
+     * Upsert одного `.md`-файла (watcher и full-sync job). В отличие от монолитного [fullSync]
+     * берёт страницу свежим `findBySlug` в транзакции вызывающего, а не из заранее загруженного снимка.
+     */
+    fun syncSingleFile(file: File, logPrefix: String = "Watcher"): UpsertOutcome {
         val slug = file.nameWithoutExtension
         if (isSuspiciousFilesystemSlug(slug)) {
-            log.warn("Watcher: skipping suspicious slug '{}' from file '{}'", slug, file.absolutePath)
-            return
+            log.warn("{}: skipping suspicious slug '{}' from file '{}'", logPrefix, slug, file.absolutePath)
+            return UpsertOutcome.UNCHANGED
         }
         val content = file.readText()
         val contentDir = File(wikiProperties.contentDir)
         val folder = resolveOrCreateFolderChain(contentDir, file)
         val existing = pageRepository.findBySlug(slug)
-        upsertPageFromFile(slug, file, content, folder, existing, "Watcher")
+        return upsertPageFromFile(slug, file, content, folder, existing, logPrefix)
+    }
+
+    /**
+     * Снимок `.md`-файлов контента для full sync: slug → файл. Исключения те же, что у обхода
+     * (корзина `.trash`, `.pkm`), подозрительные slug пропускаются, при дубле slug остаётся
+     * первый встреченный файл. Порядок — по slug: стабильный и воспроизводимый, курсор
+     * full-sync job сравнивает slug.
+     *
+     * `null` — корень контента отсутствовал (только что создан): sync ничего не делает — в частности,
+     * не считает все страницы «орфанами» (как монолитный [fullSync]).
+     */
+    fun collectSyncFiles(): SortedMap<String, File>? {
+        val contentDir = File(wikiProperties.contentDir)
+        if (!contentDir.exists()) {
+            contentDir.mkdirs()
+            return null
+        }
+        val mdFiles = collectMarkdownFiles(contentDir)
+        if (log.isDebugEnabled) {
+            log.debug("Sync: walked {} .md files under {}", mdFiles.size, contentDir.absolutePath)
+        }
+        val filesBySlug = TreeMap<String, File>()
+        for (file in mdFiles) {
+            val slug = file.nameWithoutExtension
+            if (isSuspiciousFilesystemSlug(slug)) {
+                log.warn("Sync: skipping suspicious slug '{}' from file '{}'", slug, file.absolutePath)
+                continue
+            }
+            val existing = filesBySlug.putIfAbsent(slug, file)
+            if (existing != null && existing.absolutePath != file.absolutePath) {
+                log.warn(
+                    "Sync: duplicate slug '{}' detected; keeping '{}' and ignoring '{}'",
+                    slug,
+                    existing.absolutePath,
+                    file.absolutePath
+                )
+            }
+        }
+        return filesBySlug
+    }
+
+    /**
+     * Hard-delete активной страницы, чей `.md` исчез с диска (шаг удаления full sync).
+     * `false` — пропуск: soft-deleted страницы sync не трогает (их файлы в корзине `.trash`,
+     * очистка корзины — ручное действие, hard delete через API), либо по slug/пути ещё висит
+     * отложенный after-commit markdown write (create/update пишут файл после commit; concurrent
+     * reconcile не должен удалить строку в этом окне: строка в БД есть, файла ещё нет).
+     */
+    fun removeMissingPage(page: Page): Boolean {
+        val slug = page.slug
+        if (page.deletedAt != null) return false
+        if (wikiFileService.hasPendingDiskWrite(slug) || wikiFileService.hasPendingDiskWritePath(page.filePath)) {
+            log.info("Sync: skip remove for '{}'; markdown write still pending", slug)
+            return false
+        }
+        pageMetadataService.deleteSourceLinks(page)
+        // Без detach входящих ссылок FK fk_links_target блокирует удаление.
+        pageMetadataService.detachIncomingLinks(page)
+        attachmentService.deleteAllForPage(page.id!!)
+        ragService.deletePageChunks(page.id!!)
+        pageRepository.delete(page)
+        log.info("Sync: removed page '$slug'")
+        return true
+    }
+
+    /**
+     * Финализация full sync: чистка осиротевших тегов (после удалений) и регистрация вложений,
+     * лежащих в `uploads/` без строки в БД. Возвращает число зарегистрированных вложений.
+     * Выполняется в транзакции вызывающего.
+     */
+    fun finalizeFullSync(cleanupOrphanedTags: Boolean): Int {
+        if (cleanupOrphanedTags) {
+            pageMetadataService.cleanupOrphanedTags()
+        }
+        return attachmentService.syncFromDisk().added
     }
 
     /**

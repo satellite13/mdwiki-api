@@ -265,6 +265,73 @@ class SyncServiceTest {
         verify(pageRepository, never()).delete(any<Page>())
     }
 
+    // ---- Шаги full-sync job: тот же wikiSyncLock/advisory-лок, но на один элемент ----
+
+    @Test
+    fun `syncFileStep takes the advisory lock before the upsert and returns the outcome`() {
+        File(tempDir.toFile(), "step-page.md").writeText("# Step\nbody")
+        whenever(pageRepository.save(any<Page>())).thenAnswer { it.arguments[0] }
+
+        val outcome = syncService.syncFileStep(File(tempDir.toFile(), "step-page.md"))
+
+        assertEquals(WikiSyncEngine.UpsertOutcome.ADDED, outcome)
+        inOrder(pageRepository) {
+            verify(pageRepository).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+            verify(pageRepository).findBySlug("step-page")
+        }
+        verify(pageRepository).save(argThat<Page> { slug == "step-page" && folder == null })
+    }
+
+    @Test
+    fun `removeMissingPageStep hard-deletes an orphan after the advisory lock`() {
+        val page = Page(id = UUID.randomUUID(), slug = "gone", title = "Gone")
+        page.filePath = tempDir.resolve("gone.md").toString()
+        whenever(pageRepository.findBySlug("gone")).thenReturn(page)
+
+        assertTrue(syncService.removeMissingPageStep("gone"))
+
+        inOrder(pageRepository) {
+            verify(pageRepository).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+            verify(pageRepository).delete(page)
+        }
+        verify(pageMetadataService).deleteSourceLinks(page)
+        verify(pageMetadataService).detachIncomingLinks(page)
+    }
+
+    @Test
+    fun `removeMissingPageStep skips when the markdown file is back on disk`() {
+        // Между сканом job'а и шагом файл вернулся (watcher его уже применил): guard watcher-пути
+        File(tempDir.toFile(), "returned.md").writeText("# Returned\nbody")
+        val page = Page(id = UUID.randomUUID(), slug = "returned", title = "Returned")
+        whenever(pageRepository.findBySlug("returned")).thenReturn(page)
+
+        assertFalse(syncService.removeMissingPageStep("returned"))
+
+        verify(pageRepository, never()).delete(any<Page>())
+        verify(pageMetadataService, never()).deleteSourceLinks(any())
+    }
+
+    @Test
+    fun `removeMissingPageStep returns false when the page is already gone`() {
+        whenever(pageRepository.findBySlug("vanished")).thenReturn(null)
+
+        assertFalse(syncService.removeMissingPageStep("vanished"))
+
+        verify(pageRepository, never()).delete(any<Page>())
+    }
+
+    @Test
+    fun `finalizeFullSyncStep registers attachments and cleans tags only after removals`() {
+        whenever(attachmentService.syncFromDisk()).thenReturn(AttachmentService.AttachmentSyncResult(2))
+
+        assertEquals(2, syncService.finalizeFullSyncStep(cleanupOrphanedTags = false))
+        verify(pageMetadataService, never()).cleanupOrphanedTags()
+
+        assertEquals(2, syncService.finalizeFullSyncStep(cleanupOrphanedTags = true))
+        verify(pageRepository, times(2)).acquireTransactionAdvisoryLock(MultiPageMutationLock.KEY)
+        verify(pageMetadataService).cleanupOrphanedTags()
+    }
+
     private fun mockPagedFindAll(pages: List<Page>) {
         whenever(pageRepository.findAll(any<Pageable>())).thenReturn(PageImpl(pages))
     }

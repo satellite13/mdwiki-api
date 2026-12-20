@@ -34,6 +34,10 @@ interface PageRepository : JpaRepository<Page, UUID> {
     @Query("select p.id from Page p where p.deletedAt is null")
     fun findAllActiveIds(): List<UUID>
 
+    /** Только slug активных страниц (проекция): full-sync job считает орфаны без загрузки тел страниц. */
+    @Query("select p.slug from Page p where p.deletedAt is null")
+    fun findAllActiveSlugs(): List<String>
+
     @Lock(LockModeType.PESSIMISTIC_WRITE)
     @Query("select p from Page p where p.slug = :slug")
     fun findBySlugForUpdate(@Param("slug") slug: String): Page?

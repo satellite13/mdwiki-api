@@ -89,6 +89,47 @@ class SyncService(
         merged
     }
 
+    // ---- Шаги full sync как durable job (FullSyncJobHandler): те же wikiSyncLock и advisory-лок,
+    // но на один элемент, а не на весь sync — watcher не замирает на минуты, прогресс/отмена/resume
+    // идут между элементами. Каждый шаг — своя короткая транзакция; вызывать вне внешней транзакции. ----
+
+    /** Upsert одного `.md`-файла (фаза файлов full-sync job). */
+    @Transactional
+    fun syncFileStep(file: File): WikiSyncEngine.UpsertOutcome = synchronized(wikiSyncLock) {
+        MultiPageMutationLock.acquire(pageRepository)
+        wikiSyncEngine.syncSingleFile(file, logPrefix = "Sync job")
+    }
+
+    /**
+     * Hard-delete страницы, чей файл исчез с диска (фаза удалений full-sync job).
+     * Страница перечитывается по slug внутри транзакции шага. Дополнительно к guard'ам
+     * [WikiSyncEngine.removeMissingPage] — guard watcher-пути ([removePage]): между сканом диска
+     * и этим шагом файл мог вернуться на диск (watcher уже успел его применить) — тогда не удаляем.
+     */
+    @Transactional
+    fun removeMissingPageStep(slug: String): Boolean = synchronized(wikiSyncLock) {
+        MultiPageMutationLock.acquire(pageRepository)
+        val page = pageRepository.findBySlug(slug) ?: return false
+        if (wikiFileService.findMarkdownFileForSlug(slug) != null) {
+            log.info("Sync job: skip remove for '{}'; markdown file is back on disk", slug)
+            return false
+        }
+        wikiSyncEngine.removeMissingPage(page)
+    }
+
+    /** Финализация full-sync job: чистка осиротевших тегов + регистрация вложений с диска; возвращает их число. */
+    @Transactional
+    fun finalizeFullSyncStep(cleanupOrphanedTags: Boolean): Int = synchronized(wikiSyncLock) {
+        MultiPageMutationLock.acquire(pageRepository)
+        wikiSyncEngine.finalizeFullSync(cleanupOrphanedTags)
+    }
+
+    /** После full-sync job (успех или отмена): сброс кэша папок + SSE `tree-updated`, как у монолитного [fullSync]. */
+    fun notifyFullSyncApplied() {
+        folderService.invalidateCache()
+        treeEventsService.publishTreeUpdated()
+    }
+
     @Transactional
     fun syncSingleFile(file: File) = synchronized(wikiSyncLock) {
         wikiSyncEngine.syncSingleFile(file)
