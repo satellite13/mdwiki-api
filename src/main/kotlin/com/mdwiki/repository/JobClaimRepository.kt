@@ -35,9 +35,15 @@ class JobClaimRepository(private val jdbc: JdbcTemplate) {
     /**
      * Единственная точка инкремента `attempt`: QUEUED или RUNNING с истёкшим lease → RUNNING
      * с новым lease от часов БД, `attempt = attempt + 1` возвращается как fencing-токен.
-     * Взаимоисключение по типу (один RUNNING на type) — через NOT EXISTS, конкуренты —
-     * через FOR UPDATE SKIP LOCKED. `attempt > maxAttempts` не claim'ится: такие задачи
-     * завершает recovery ([requeueExpired]).
+     * Взаимоисключение по типу (один RUNNING на type): NOT EXISTS видит только закоммиченные
+     * данные, поэтому перекрывающиеся claim-tx считали бы друг друга ещё незакоммиченным
+     * RUNNING как QUEUED (commit-window гонка → два RUNNING одного type). Окно закрывает
+     * `pg_try_advisory_xact_lock` по type: try-lock не блокирует и держится до конца короткой
+     * claim-tx — конкурент того же type получает пустой результат (а не «второй» RUNNING),
+     * другой type не задерживается; после коммита NOT EXISTS видит закоммиченный RUNNING.
+     * FOR UPDATE окно не закрывает — блокирует конкретные строки, а конкурент ищет среди
+     * других строк; конкуренты на одной строке расходятся через FOR UPDATE SKIP LOCKED.
+     * `attempt > maxAttempts` не claim'ится: такие задачи завершает recovery ([requeueExpired]).
      */
     fun claimNext(leaseSeconds: Long, maxAttempts: Int): ClaimedJob? = jdbc.query(
         """
@@ -49,7 +55,8 @@ class JobClaimRepository(private val jdbc: JdbcTemplate) {
           WHERE (j.status = 'QUEUED' OR (j.status = 'RUNNING' AND j.lease_until < now()))
             AND j.attempt <= ?
             AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.type = j.type AND r.status = 'RUNNING' AND r.id <> j.id)
-          ORDER BY j.created_at
+            AND pg_try_advisory_xact_lock(hashtextextended(j.type, 0))
+          ORDER BY j.created_at, j.id
           FOR UPDATE SKIP LOCKED
           LIMIT 1
         )
@@ -115,21 +122,21 @@ class JobClaimRepository(private val jdbc: JdbcTemplate) {
     ).firstOrNull() ?: true
 
     /**
-     * QUEUED → RUNNING; RUNNING с истёкшим lease → RUNNING (recovery). `started_at` проставляется
-     * claim'ом (`now()` БД) на каждую попытку; COALESCE сохраняет его, если claim не задал. `attempt`
-     * не меняется — счётчик ведёт только [claimNext].
+     * QUEUED → RUNNING; RUNNING с истёкшим lease → RUNNING (recovery). `started_at` здесь не
+     * трогается: его проставляет только claim (`started_at = now()` от часов БД на каждую
+     * попытку), JVM-часы в lease/жизненный цикл не участвуют. `attempt` не меняется —
+     * счётчик ведёт только [claimNext].
      *
      * Контракт: вызывается только как первый шаг после claim/recovery (в той же короткой tx, что и
      * claim). Повторный вызов на живой lease вернёт false — задачу живого воркера нельзя «переподнять».
      */
-    fun markRunning(id: UUID, startedAt: Instant, leaseSeconds: Long): Boolean = jdbc.update(
+    fun markRunning(id: UUID, leaseSeconds: Long): Boolean = jdbc.update(
         """
         UPDATE jobs
-        SET status = 'RUNNING', started_at = COALESCE(started_at, ?),
-            lease_until = now() + (? * interval '1 second')
+        SET status = 'RUNNING', lease_until = now() + (? * interval '1 second')
         WHERE id = ? AND (status = 'QUEUED' OR (status = 'RUNNING' AND lease_until < now()))
         """.trimIndent(),
-        Timestamp.from(startedAt), leaseSeconds, id
+        leaseSeconds, id
     ) == 1
 
     /** Прогресс + heartbeat: `failed`/`currentItem` = null оставляют прежнее значение. Только для RUNNING с тем же [attempt]. */

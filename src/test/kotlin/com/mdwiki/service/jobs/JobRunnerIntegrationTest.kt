@@ -7,10 +7,15 @@ import com.mdwiki.model.JobType
 import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
 import com.mdwiki.service.JobService
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.context.TestConfiguration
@@ -18,6 +23,7 @@ import org.springframework.context.annotation.Bean
 import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
+import java.sql.Timestamp
 import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -313,10 +319,157 @@ class JobRunnerIntegrationTest {
         }
     }
 
+    @Test
+    fun `shutdown with an active RUNNING job leaves it untouched - lease is frozen and next start's recovery picks it up`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        testHandler.register(job.id!!) { handle ->
+            handle.progress(1, 2)
+            // «жёсткая» гибель воркера (Error): dispatch ловит только Exception, поэтому задача
+            // не проваливается FAILED'ом, а остаётся RUNNING — как при shutdown/JVM-exit
+            throw AssertionError("simulated hard worker death")
+        }
+        val startedRunner = JobRunner(
+            claims, service, listOf(testHandler),
+            JobsRunnerConfig(runnerThreads = 1, pollIntervalMs = 100), mapper, transactionManager
+        )
+        startedRunner.onApplicationReady()
+        await { jdbc.queryForObject("select progress_done from jobs where id = ?", Int::class.java, job.id) == 1 }
+
+        val frozenLease = jdbc.queryForObject("select lease_until from jobs where id = ?", Timestamp::class.java, job.id)
+        startedRunner.shutdown()
+
+        // shutdown не завершает активную задачу и не переписывает её состояние:
+        // RUNNING остаётся, lease не продлевается — recovery подхватит на следующем старте
+        assertThat(statusOf(job.id!!)).isEqualTo(JobStatus.RUNNING)
+        assertThat(attemptOf(job.id!!)).isEqualTo(1)
+        Thread.sleep(200) // пуллер за это время успел бы опросить очередь — записей по задаче больше нет
+        assertThat(jdbc.queryForObject("select lease_until from jobs where id = ?", Timestamp::class.java, job.id))
+            .isEqualTo(frozenLease)
+
+        // следующий старт: recovery возвращает задачу в очередь, новый воркер добирает её как attempt 2
+        val resumedRunner = JobRunner(
+            claims, service, listOf(testHandler),
+            JobsRunnerConfig(pollIntervalMs = 3_600_000), mapper, transactionManager
+        )
+        jdbc.update("update jobs set lease_until = now() - interval '1 hour' where id = ?", job.id)
+        assertThat(resumedRunner.recovery()).isEqualTo(1)
+        assertThat(statusOf(job.id!!)).isEqualTo(JobStatus.QUEUED)
+
+        testHandler.register(job.id!!) { handle ->
+            assertThat(handle.attempt).isEqualTo(2)
+            handle.progress(1, 2)
+        }
+        resumedRunner.processDueNow()
+
+        val resumed = jobs.findById(job.id!!).orElseThrow()
+        assertThat(resumed.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(resumed.attempt).isEqualTo(2)
+    }
+
+    @Test
+    fun `fencing refusal warns once per handle - repeated stale writes with the same attempt stay silent`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        // первая попытка становится zombie: lease истёк, задача перехвачена новым воркером
+        val zombie = claims.claimNext(leaseSeconds = 60, maxAttempts = 3)!!.attempt
+        jdbc.update("update jobs set lease_until = now() - interval '1 hour' where id = ?", job.id)
+        val live = claims.claimNext(leaseSeconds = 60, maxAttempts = 3)!!.attempt
+        assertThat(live).isEqualTo(zombie + 1)
+
+        val zombieHandle = JobHandle(job.id!!, zombie, params = mapper.createObjectNode(), cursor = null, service = service)
+        val liveHandle = JobHandle(job.id!!, live, params = mapper.createObjectNode(), cursor = null, service = service)
+
+        val logger = LoggerFactory.getLogger(JobHandle::class.java) as Logger
+        val appender = ListAppender<ILoggingEvent>()
+        // без start() AppenderBase.doAppend молча отбрасывает события
+        appender.start()
+        logger.addAppender(appender)
+        try {
+            assertThat(zombieHandle.progress(1, 1)).isFalse()
+            assertThat(zombieHandle.updateCursor("zombie-cursor")).isFalse()
+            assertThat(zombieHandle.appendError("z.md", "boom")).isFalse()
+            // живой воркер пишет успешно — без WARN
+            assertThat(liveHandle.progress(2, 2)).isTrue()
+            assertThat(liveHandle.updateCursor("live-cursor")).isTrue()
+        } finally {
+            logger.detachAppender(appender)
+        }
+
+        val warns = appender.list.filter { it.level == Level.WARN }
+        assertThat(warns).hasSize(1)
+        assertThat(warns.single().formattedMessage).contains("helper write refused")
+    }
+
+    @Test
+    fun `markRunning right after a real claim is a no-op returning false - claim already set RUNNING with a live lease`() {
+        val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+
+        val claimed = claims.claimNext(leaseSeconds = 120, maxAttempts = 3)!!
+        assertThat(claimed.id).isEqualTo(job.id)
+        // runner вызывает markRunning как первый шаг claim-tx; claim уже поставил RUNNING
+        // с живым lease, поэтому ветка QUEUED/RUNNING-expired не матчится — штатный false
+        assertThat(service.markRunning(claimed.id, leaseSeconds = 120)).isFalse()
+
+        val stored = jobs.findById(job.id!!).orElseThrow()
+        assertThat(stored.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(stored.attempt).isEqualTo(1)
+        assertThat(stored.startedAt).isNotNull() // started_at проставлен claim'ом (now() БД)
+        // false-ветка ничего не записала: lease остался от claim'а
+        val leaseLeft = jdbc.queryForObject(
+            "select extract(epoch from (lease_until - now()))::double precision from jobs where id = ?",
+            Double::class.java,
+            job.id
+        )
+        assertThat(leaseLeft).isBetween(115.0, 120.5)
+    }
+
+    @Test
+    fun `concurrent claimNext of one type claims at most one job - different types claim independently`() {
+        // один type: два конкурентных claim'а → максимум один воркер получает задачу
+        val first = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val second = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val (a, b) = claimConcurrently()
+        val claimed = listOfNotNull(a, b).single()
+        assertThat(claimed.attempt).isEqualTo(1)
+        val notClaimedId = if (claimed.id == first.id!!) second.id!! else first.id!!
+        val untouched = jdbc.queryForMap("select status, attempt from jobs where id = ?", notClaimedId)
+        assertThat(untouched["status"]).isEqualTo("QUEUED")
+        assertThat(untouched["attempt"]).isEqualTo(0)
+
+        jdbc.update("delete from jobs")
+
+        // разные type: advisory-локи по типу не пересекаются — оба воркера получают задачу
+        val sameType = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
+        val otherTypeId = UUID.randomUUID()
+        jdbc.update(
+            "insert into jobs(id, type, owner_username) values (?, ?, ?)",
+            otherTypeId, "MYSTERY_TYPE", "alice"
+        )
+        val (c, d) = claimConcurrently()
+        assertThat(listOfNotNull(c, d)).hasSize(2)
+        assertThat(listOfNotNull(c?.type, d?.type)).containsExactlyInAnyOrder("REINDEX_ALL", "MYSTERY_TYPE")
+        assertThat(listOfNotNull(c?.id, d?.id)).containsExactlyInAnyOrder(sameType.id!!, otherTypeId)
+    }
+
     // ---- helpers ----
+
+    /** Два конкурентных [JobClaimRepository.claimNext] со стартовым гейтом; возвращает оба исхода. */
+    private fun claimConcurrently(): Pair<JobClaimRepository.ClaimedJob?, JobClaimRepository.ClaimedJob?> {
+        val startGate = CountDownLatch(1)
+        var first: JobClaimRepository.ClaimedJob? = null
+        var second: JobClaimRepository.ClaimedJob? = null
+        val workerA = thread { startGate.await(); first = claims.claimNext(leaseSeconds = 120, maxAttempts = 3) }
+        val workerB = thread { startGate.await(); second = claims.claimNext(leaseSeconds = 120, maxAttempts = 3) }
+        startGate.countDown()
+        workerA.join(TimeUnit.SECONDS.toMillis(10))
+        workerB.join(TimeUnit.SECONDS.toMillis(10))
+        return first to second
+    }
 
     private fun statusOf(id: UUID): JobStatus =
         JobStatus.valueOf(requireNotNull(jdbc.queryForObject("select status from jobs where id = ?", String::class.java, id)))
+
+    private fun attemptOf(id: UUID): Int =
+        requireNotNull(jdbc.queryForObject("select attempt from jobs where id = ?", Int::class.java, id))
 
     private fun await(condition: () -> Boolean) {
         val deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos()

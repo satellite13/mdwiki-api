@@ -95,10 +95,16 @@ class JobService(
     // с устаревшим токеном (пережившего recovery, когда задачу перехватил новый воркер) отклоняются:
     // он не может затереть прогресс/курсор/ошибки живого воркера и не может завершить задачу частично.
 
-    /** Первый шаг после claim/recovery; повторный вызов на живой lease вернёт false (см. [JobClaimRepository.markRunning]). */
+    /**
+     * Первый шаг после claim/recovery; повторный вызов на живой lease вернёт false (см. [JobClaimRepository.markRunning]).
+     *
+     * Без дефолта у [leaseSeconds]: бин проксирован (@Transactional), а default-arg в Kotlin
+     * читает поле receiver'а напрямую — у CGLIB-прокси поля не инициализированы, дефолтный
+     * вызов падал бы NPE.
+     */
     @Transactional
-    fun markRunning(id: UUID, leaseSeconds: Long = config.leaseSeconds): Boolean =
-        claims.markRunning(id, startedAt = PersistentInstant.now(), leaseSeconds = leaseSeconds)
+    fun markRunning(id: UUID, leaseSeconds: Long): Boolean =
+        claims.markRunning(id, leaseSeconds = leaseSeconds)
 
     /** [failed] и [currentItem] = null оставляют прежние значения; lease продлевается. `currentItem` обрезается до `varchar(512)`. */
     @Transactional
@@ -113,9 +119,10 @@ class JobService(
         id, attempt, done, total, failed, currentItem?.take(MAX_ITEM_LENGTH), config.leaseSeconds
     )
 
+    /** Курсор resumable-обработчика + heartbeat; обрезается до 512 символов (курсоры короткие — page-id'ы). */
     @Transactional
     fun updateCursor(id: UUID, attempt: Int, cursor: String): Boolean =
-        claims.updateCursor(id, attempt, cursor, config.leaseSeconds)
+        claims.updateCursor(id, attempt, cursor.take(MAX_CURSOR_LENGTH), config.leaseSeconds)
 
     /** SELECT `cancel_requested` для кооперативной отмены; отсутствующий attempt (zombie) → true. */
     @Transactional(readOnly = true)
@@ -181,6 +188,7 @@ class JobService(
         private const val NOT_FOUND_MESSAGE = "Job not found"
         private const val MAX_LIMIT = 200
         private const val MAX_ITEM_LENGTH = 512
+        private const val MAX_CURSOR_LENGTH = 512
         private const val MAX_ERROR_LENGTH = 4000
     }
 }

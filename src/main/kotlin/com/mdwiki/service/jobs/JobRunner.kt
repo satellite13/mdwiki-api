@@ -23,8 +23,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Runner durable-jobs: пул воркеров-поллеров разбирает очередь через
- * [JobClaimRepository.claimNext] (`FOR UPDATE SKIP LOCKED`, взаимоисключение по типу) и
- * dispatch'ит handler'ы ([JobHandler] — Spring-бины).
+ * [JobClaimRepository.claimNext] (`FOR UPDATE SKIP LOCKED`, взаимоисключение по типу —
+ * NOT EXISTS + advisory-лок) и dispatch'ит handler'ы ([JobHandler] — Spring-бины).
  *
  * Транзакционный контракт (ревью Этапа 1):
  * - claim + markRunning — одна короткая tx ([TransactionTemplate] REQUIRES_NEW, по образцу
@@ -167,7 +167,10 @@ class JobRunner(
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return
-            } catch (error: Exception) {
+            } catch (error: Throwable) {
+                // Throwable, а не Exception: Error из handler'а (OOM, NoClassDefFoundError,
+                // AssertionError) не должен молча убивать поток воркера — иначе fixed pool
+                // деградирует 2→1→0, а очередь перестаёт разбираться.
                 log.error("JobRunner poll cycle failed; next attempt in {} ms", config.pollIntervalMs, error)
                 try {
                     Thread.sleep(config.pollIntervalMs)
@@ -186,14 +189,16 @@ class JobRunner(
             finishSafely(claimed, JobStatus.FAILED, result = null, error = "no handler for job type ${claimed.type}")
             return
         }
-        val handle = JobHandle(
-            jobId = claimed.id,
-            attempt = claimed.attempt,
-            params = mapper.readTree(claimed.paramsJson),
-            cursor = claimed.cursor,
-            service = service
-        )
         try {
+            // construction внутри try: ошибка парсинга params (битый JSON) — это FAILED задачи,
+            // а не крэш поллера из error-цикла
+            val handle = JobHandle(
+                jobId = claimed.id,
+                attempt = claimed.attempt,
+                params = mapper.readTree(claimed.paramsJson),
+                cursor = claimed.cursor,
+                service = service
+            )
             handler.run(handle)
             if (handle.cancelObserved) {
                 val (done, total) = handle.reportedProgress

@@ -383,16 +383,18 @@ class JobServiceTest {
     }
 
     @Test
-    fun `oversized per-item fields, current item and finish error are truncated`() {
+    fun `oversized per-item fields, cursor, current item and finish error are truncated`() {
         val job = service.create(JobType.REINDEX_ALL, emptyMap(), "alice")
         val attempt = claim(job.id!!)!!
         service.markRunning(job.id!!, leaseSeconds = 60)
 
         assertThat(service.reportProgress(job.id!!, attempt, done = 1, total = 2, currentItem = "c".repeat(600))).isTrue()
+        assertThat(service.updateCursor(job.id!!, attempt, "c".repeat(600))).isTrue()
         assertThat(service.appendPerItemError(job.id!!, attempt, "x".repeat(600), "m".repeat(5000))).isTrue()
         assertThat(service.appendPerItemError(job.id!!, attempt, "short.md", "short")).isTrue()
         val stored = jobs.findById(job.id!!).orElseThrow()
         assertThat(stored.currentItem).hasSize(512)
+        assertThat(stored.lastCursor).hasSize(512)
         val entry = stored.perItemErrors.first()
         assertThat(entry.path("item").asText()).hasSize(512)
         assertThat(entry.path("message").asText()).hasSize(4000)
@@ -443,11 +445,14 @@ class JobServiceTest {
         assertThat(queuedJson.get("result").isNull()).isTrue()
     }
 
-    /** Эмуляция claimNext (Этап 2): единственное место, где растёт `attempt`; возвращает новый токен. */
+    /**
+     * Эмуляция claimNext (Этап 2): единственное место, где растёт `attempt`; возвращает новый токен.
+     * Как настоящий claimNext, ставит `started_at = now()` от часов БД (markRunning его не трогает).
+     */
     private fun claim(id: UUID): Int? {
         val claimed = jdbc.update(
             """
-            update jobs set attempt = attempt + 1
+            update jobs set attempt = attempt + 1, started_at = now()
             where id = ? and (status = 'QUEUED' or (status = 'RUNNING' and lease_until < now()))
             """.trimIndent(),
             id
