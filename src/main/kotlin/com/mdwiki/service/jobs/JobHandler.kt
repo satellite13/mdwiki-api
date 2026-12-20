@@ -19,6 +19,14 @@ interface JobHandler {
     /** Тип задач, которые обрабатывает этот handler; дубликаты типа между бинами — ошибка конфигурации. */
     val type: JobType
 
+    /**
+     * Ключи `jobs.params`, которые handler чекпоинтит через [JobHandle.updateParams] и которые runner
+     * снимает из params в terminal-переходе ([JobService.finish]): после завершения resume невозможен,
+     * чекпоинт больше не нужен, а `Job` грузит params eagerly в list/get — план импорта на большом бандле
+     * ~MB на задачу. Пусто по умолчанию: параметры пользователя (`zipPath` и т.п.) не трогаются.
+     */
+    val checkpointParamKeys: Set<String> get() = emptySet()
+
     /** Выполняет задачу до завершения/кооперативной отмены; исключение = FAILED (retry не автоматический). */
     fun run(handle: JobHandle)
 }

@@ -33,6 +33,7 @@ import org.mockito.kotlin.argThat
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.doThrow
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.isNull
 import org.mockito.kotlin.whenever
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -42,6 +43,8 @@ import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean
 import org.springframework.transaction.PlatformTransactionManager
+import org.springframework.transaction.TransactionDefinition
+import org.springframework.transaction.support.TransactionTemplate
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.Comparator
@@ -56,15 +59,18 @@ import kotlin.concurrent.thread
 /**
  * [BundleImportJobHandler] против реальной БД и реального content dir (по образцу [FullSyncJobHandlerIntegrationTest]):
  * happy path (папки, remap slug'а, переписанные ссылки, вложение, план в params), отмена между страницами,
- * resume по плану после «падения» воркера (prepare не повторяется, дублей нет), идемпотентность шага
- * страницы (краш между create и курсором), per-item errors (падение CreatePageUseCase, файла нет в zip),
- * контракт params и подменённый zip.
+ * resume по плану после «падения» воркера (prepare не повторяется, дублей нет; в т.ч. окно «план есть,
+ * курсор пуст» между prepare-tx и updateCursor("prepare")), идемпотентность шага страницы (краш между
+ * create и курсором), per-item errors (падение CreatePageUseCase, файла нет в zip) и cap `result.errors`,
+ * контракт params, подменённый zip (другой набор страниц; тот же набор, другое содержимое — по sha-256
+ * плана) и rollback prepare при отказе чекпоинта (воркер superseded).
  *
  * Контекст — со своим content dir и своим allowed-import-dir ([DynamicPropertySource]); реальный watcher
- * отключён ([MockitoBean] FileWatcherService), [EmbeddingProvider] мокается. [CreatePageUseCase] — spy без
- * заглушек по умолчанию: заглушки `execute` — детерминированные точки входа (latch на N-й странице для
- * отмены, бросок для per-item error). Владелец задачи — реальный ADMIN-пользователь: страницы/папки/
- * вложения создаются от его имени (CreatePageUseCase и FolderAccessPolicy ищут пользователя в БД).
+ * отключён ([MockitoBean] FileWatcherService), [EmbeddingProvider] мокается. [CreatePageUseCase] и
+ * [ImportBundleUseCase] — spy без заглушек по умолчанию: заглушки — детерминированные точки входа (latch
+ * на N-й странице для отмены, бросок для per-item error, подмена attempt перед onPlan для отказа чекпоинта).
+ * Владелец задачи — реальный ADMIN-пользователь: страницы/папки/вложения создаются от его имени
+ * (CreatePageUseCase и FolderAccessPolicy ищут пользователя в БД).
  * Контекстный runner не стартует (глобально `MDWIKI_JOBS_STARTUP_ENABLED=false`); каждый тест водит
  * выделенный [JobRunner] через processDueNow()/recovery().
  */
@@ -85,9 +91,9 @@ class BundleImportJobHandlerIntegrationTest {
     }
 
     @Autowired lateinit var handler: BundleImportJobHandler
-    @Autowired lateinit var useCase: ImportBundleUseCase
     @Autowired lateinit var claims: JobClaimRepository
     @Autowired lateinit var service: JobService
+    @Autowired lateinit var config: JobsRunnerConfig
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var pages: PageRepository
     @Autowired lateinit var folders: FolderRepository
@@ -99,6 +105,7 @@ class BundleImportJobHandlerIntegrationTest {
     @MockitoBean lateinit var embeddingProvider: EmbeddingProvider
     @MockitoBean lateinit var fileWatcherService: FileWatcherService
     @MockitoSpyBean lateinit var createPageUseCase: CreatePageUseCase
+    @MockitoSpyBean lateinit var useCase: ImportBundleUseCase
 
     /** Выделенный раннер теста: claim'ы только по явному вызову, фоновые поллеры не просыпаются. */
     private lateinit var runner: JobRunner
@@ -170,28 +177,26 @@ class BundleImportJobHandlerIntegrationTest {
         assertThat(result.path("remappedSlugs")[0].path("from").asText()).isEqualTo("bi-intro")
         assertThat(result.path("remappedSlugs")[0].path("to").asText()).isEqualTo("bi-intro-2")
         assertThat(result.path("errors")).isEmpty()
-        // план чекпоинчен в params тем же коммитом, что prepare (zipPath сохранён)
-        val plan = requireNotNull(BundleImportPlan.fromParams(mapper, done.params))
+        assertThat(result.path("errorsOmitted").asInt()).isZero()
+        // terminal-переход снимает чекпоинт из params (Job грузит params eagerly в list/get), zipPath остаётся;
+        // сам план (slugMap, папки, вложения, sha-256 zip'а) проверяет cancel-тест по params живой задачи
+        assertThat(BundleImportPlan.fromParams(mapper, done.params)).isNull()
         assertThat(done.params.path("zipPath").asText()).isEqualTo(zip.toString())
-        assertThat(plan.slugMap).containsEntry("bi-intro", "bi-intro-2").containsEntry("bi-chapter-1", "bi-chapter-1")
-        assertThat(plan.folders).hasSize(1)
-        assertThat(plan.folders[0].path).containsExactly("bi-Book")
-        assertThat(plan.attachments).containsKey("pic.png")
-        // страницы: remap + переписанные wikilink/URL вложения, в папке Book; корневая — без папки; владелец — owner задачи
+        // вложение: строка в БД с новым storedName и файл в uploads/
+        val attachment = attachments.findAll().single { it.originalName == "bi-diagram.png" }
+        assertThat(contentDir.resolve("uploads").resolve(attachment.storedName)).exists()
+        // страницы: remap + переписанные wikilink/URL вложений (на storedName загруженного файла), в папке Book;
+        // корневая — без папки; владелец — owner задачи
         val intro = pages.findBySlug("bi-intro-2")
         assertThat(intro).isNotNull()
         assertThat(intro!!.contentMd).contains("[[chapter-1]]")
-        assertThat(intro.contentMd).contains("/api/uploads/${plan.attachments["pic.png"]}")
+        assertThat(intro.contentMd).contains("/api/uploads/${attachment.storedName})")
         assertThat(intro.contentMd).doesNotContain("/api/uploads/pic.png)")
         assertThat(folderNameOf("bi-intro-2")).isEqualTo("bi-Book")
         assertThat(folderNameOf("bi-chapter-1")).isEqualTo("bi-Book")
         assertThat(folderNameOf("bi-root-page")).isNull()
         assertThat(createdByOf("bi-intro-2")).isEqualTo(OWNER)
         assertThat(jdbc.queryForObject("select count(*) from folders where name like 'bi-%'", Int::class.java)).isEqualTo(1)
-        // вложение: строка в БД с новым storedName и файл в uploads/
-        val attachment = attachments.findAll().single { it.originalName == "bi-diagram.png" }
-        assertThat(attachment.storedName).isEqualTo(plan.attachments["pic.png"])
-        assertThat(contentDir.resolve("uploads").resolve(attachment.storedName)).exists()
     }
 
     @Test
@@ -216,6 +221,11 @@ class BundleImportJobHandlerIntegrationTest {
         try {
             await { statusOf(job.id!!) == JobStatus.RUNNING }
             assertThat(reachedSecondPage.await(10, TimeUnit.SECONDS)).isTrue()
+            // пока задача жива, план — в params (чекпоинт тем же коммитом, что prepare), с sha-256 zip'а
+            val live = jobs.findById(job.id!!).orElseThrow()
+            val plan = requireNotNull(BundleImportPlan.fromParams(mapper, live.params))
+            assertThat(plan.zipSha256).isEqualTo(BundleImportPlan.sha256Of(zip))
+            assertThat(plan.slugMap.keys).containsExactly("bi-p0", "bi-p1", "bi-p2", "bi-p3")
             service.requestCancel(job.id!!, OWNER, isAdmin = false)
             // requestCancel транзакционен: флаг закоммичен до возврата — можно отпускать воркера
             releaseSecondPage.countDown()
@@ -238,12 +248,14 @@ class BundleImportJobHandlerIntegrationTest {
         // CANCELLED-результат раннера: {cancelledAt: {done, total}}
         assertThat(cancelled.result?.path("cancelledAt")?.path("done")?.asInt()).isEqualTo(3)
         assertThat(cancelled.result?.path("cancelledAt")?.path("total")?.asInt()).isEqualTo(5)
-        // созданное остаётся: страницы 0-1 есть, 2-3 нет; план в params (resume продолжит по нему)
+        // созданное остаётся: страницы 0-1 есть, 2-3 нет; terminal-переход снял план из params (resume
+        // после CANCELLED невозможен), пользовательский zipPath — на месте
         assertThat(pages.findBySlug("bi-p0")).isNotNull()
         assertThat(pages.findBySlug("bi-p1")).isNotNull()
         assertThat(pages.findBySlug("bi-p2")).isNull()
         assertThat(pages.findBySlug("bi-p3")).isNull()
-        assertThat(BundleImportPlan.fromParams(mapper, cancelled.params)).isNotNull()
+        assertThat(BundleImportPlan.fromParams(mapper, cancelled.params)).isNull()
+        assertThat(cancelled.params.path("zipPath").asText()).isEqualTo(zip.toString())
     }
 
     @Test
@@ -272,10 +284,13 @@ class BundleImportJobHandlerIntegrationTest {
         assertThat(result.path("createdPages").asInt()).isEqualTo(2)
         assertThat(result.path("skipped").asInt()).isEqualTo(0)
         assertThat(result.path("failed").asInt()).isEqualTo(0)
-        // counters attempt-скоупеды: папки/вложения созданы в attempt 1; remappedSlugs — из плана (стабилен)
-        assertThat(result.path("createdFolders").asInt()).isEqualTo(0)
+        // createdFolders/attachments/remappedSlugs — факты импорта из плана (стабильны между попытками),
+        // в отличие от attempt-скоупедых счётчиков: папка Book создана в attempt 1 и в результате есть
+        assertThat(result.path("createdFolders").asInt()).isEqualTo(1)
         assertThat(result.path("attachments").asInt()).isEqualTo(0)
         assertThat(result.path("remappedSlugs")).isEmpty()
+        // terminal-переход снял план из params
+        assertThat(BundleImportPlan.fromParams(mapper, resumed.params)).isNull()
         // ни дублей страниц, ни второй папки Book (2)
         (0 until 3).forEach { assertThat(pages.findBySlug("bi-p$it")).isNotNull() }
         assertThat(pages.findBySlug("bi-p0-2")).isNull()
@@ -301,7 +316,9 @@ class BundleImportJobHandlerIntegrationTest {
         assertThat(resumed.attempt).isEqualTo(2)
         assertThat(resumed.progressFailed).isEqualTo(0)
         assertThat(resumed.perItemErrors).isEmpty()
-        assertThat(resumed.progressDone).isEqualTo(3)
+        // prepare считается сделанным (закоммичен вместе с планом): done = 1 + 3 страницы = total
+        assertThat(resumed.progressDone).isEqualTo(4)
+        assertThat(resumed.progressTotal).isEqualTo(4)
         val result = resumed.result!!
         assertThat(result.path("createdPages").asInt()).isEqualTo(2)
         assertThat(result.path("skipped").asInt()).isEqualTo(1)
@@ -380,8 +397,136 @@ class BundleImportJobHandlerIntegrationTest {
         val failed = jobs.findById(job.id!!).orElseThrow()
         assertThat(failed.status).isEqualTo(JobStatus.FAILED)
         assertThat(failed.error).isEqualTo("Bundle does not match the stored import plan (zip changed since the import started)")
+        assertThat(BundleImportPlan.fromParams(mapper, failed.params)).isNull()
         assertThat(pages.findBySlug("bi-other")).isNull()
         assertThat(pages.findBySlug("bi-p0")).isNull()
+    }
+
+    @Test
+    fun `zip replaced between attempts with the same pages but other content fails by the sha-256 stored in the plan`() {
+        // Набор slug'ов тот же — сверка только ключей slugMap пропускала подмену; план хранит sha-256 zip'а
+        // на prepare, и resume сверяет с текущим файлом (файл по тому же пути перезаписали).
+        val original = bundle("same-slugs", pages = listOf(PageSpec("p0", "P0", "body v1")))
+        val job = service.create(JobType.BUNDLE_IMPORT, mapOf("zipPath" to original.toString()), OWNER)
+        simulateAttemptAfterPrepareAndPages(original, job.id!!, pagesDone = 0)
+        Files.delete(original)
+        val replacement = original.parent.resolve(original.fileName.toString())
+        writeZip(replacement, listOf(PageSpec("p0", "P0", "body v2")))
+        zips.add(replacement)
+
+        assertThat(runner.recovery()).isEqualTo(1)
+        runner.processDueNow()
+
+        val failed = jobs.findById(job.id!!).orElseThrow()
+        assertThat(failed.status).isEqualTo(JobStatus.FAILED)
+        assertThat(failed.error).isEqualTo("Bundle does not match the stored import plan (zip changed since the import started)")
+        assertThat(failed.progressDone).isZero()
+        assertThat(pages.findBySlug("bi-p0")).isNull()
+    }
+
+    @Test
+    fun `resume with the plan in params but no cursor continues from the plan - prepare is not re-run`() {
+        // Окно между prepare-tx (папки/вложения + план закоммичены) и updateCursor("prepare"): курсор ещё
+        // пустой, а план уже в params. Пустой курсор ⇔ fresh — только если плана нет; иначе повторный prepare
+        // дал бы «Book (2)» и вторую копию вложения, а slug'и — другие значения (probe на HEAD: папки 1→2,
+        // вложения 1→2, SUCCEEDED).
+        val zip = bundle(
+            "no-cursor",
+            pages = (0 until 2).map { PageSpec("p$it", "P$it", "body $it", folderPath = listOf("bi-Book")) },
+            attachments = listOf(AttachmentSpec("pic.png", "diagram.png", byteArrayOf(1, 2, 3)))
+        )
+        val job = service.create(JobType.BUNDLE_IMPORT, mapOf("zipPath" to zip.toString()), OWNER)
+        simulateCrashedAttempt(zip, job.id!!, pagesDone = 0, cursor = null)
+
+        assertThat(runner.recovery()).isEqualTo(1)
+        assertThat(statusOf(job.id!!)).isEqualTo(JobStatus.QUEUED)
+        runner.processDueNow()
+
+        val resumed = jobs.findById(job.id!!).orElseThrow()
+        assertThat(resumed.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(resumed.attempt).isEqualTo(2)
+        assertThat(resumed.error).isNull()
+        // prepare считается сделанным (закоммичен вместе с планом): done = 1 + 2 страницы = total
+        assertThat(resumed.progressTotal).isEqualTo(3)
+        assertThat(resumed.progressDone).isEqualTo(3)
+        assertThat(resumed.lastCursor).isEqualTo("pages:1")
+        val result = resumed.result!!
+        assertThat(result.path("createdPages").asInt()).isEqualTo(2)
+        assertThat(result.path("skipped").asInt()).isZero()
+        assertThat(result.path("failed").asInt()).isZero()
+        assertThat(result.path("errors")).isEmpty()
+        assertThat(result.path("createdFolders").asInt()).isEqualTo(1)
+        assertThat(result.path("attachments").asInt()).isEqualTo(1)
+        // prepare не повторялся: одна папка Book (без «(2)»), одно вложение, страницы — в ней
+        assertThat(jdbc.queryForObject("select count(*) from folders where name like 'bi-%'", Int::class.java)).isEqualTo(1)
+        assertThat(jdbc.queryForObject("select count(*) from attachments where original_name like 'bi-%'", Int::class.java)).isEqualTo(1)
+        (0 until 2).forEach {
+            assertThat(pages.findBySlug("bi-p$it")).isNotNull()
+            assertThat(folderNameOf("bi-p$it")).isEqualTo("bi-Book")
+        }
+        assertThat(pages.findBySlug("bi-p0-2")).isNull()
+    }
+
+    @Test
+    fun `result errors are capped like per-item errors and errorsOmitted counts the hidden ones`() {
+        // per_item_errors capped (per-item-errors-cap), а result.errors был без ограничения — при этом
+        // JobService.list() отдаёт result каждой задачи: тысячи упавших страниц → мегабайты в списке
+        val cap = config.perItemErrorsCap
+        val zip = bundle("cap", pages = (0 until cap + 5).map { PageSpec("p$it", "P$it", "body $it") })
+        doThrow(IllegalStateException("boom")).whenever(createPageUseCase).execute(any(), eq(OWNER))
+        val job = service.create(JobType.BUNDLE_IMPORT, mapOf("zipPath" to zip.toString()), OWNER)
+
+        runner.processDueNow()
+
+        val done = jobs.findById(job.id!!).orElseThrow()
+        assertThat(done.status).isEqualTo(JobStatus.SUCCEEDED)
+        assertThat(done.progressFailed).isEqualTo(cap + 5)
+        assertThat(done.perItemErrors).hasSize(cap)
+        val result = done.result!!
+        assertThat(result.path("failed").asInt()).isEqualTo(cap + 5)
+        assertThat(result.path("createdPages").asInt()).isZero()
+        assertThat(result.path("errors")).hasSize(cap)
+        assertThat(result.path("errors")[0].asText()).isEqualTo("Failed to import page 'bi-p0': IllegalStateException")
+        assertThat(result.path("errorsOmitted").asInt()).isEqualTo(5)
+        assertThat(pages.findBySlug("bi-p0")).isNull()
+    }
+
+    @Test
+    fun `refused plan checkpoint rolls back prepare - no folders, attachments, files or pages and no plan`() {
+        // Воркер superseded ДО чекпоинта: attempt в БД подменён (задачу перехватил новый воркер), пока tx
+        // prepare ещё идёт. updateParams fenced по attempt → false → CheckpointRefused внутри tx → откат:
+        // папки, вложения (строки; файл удалит afterCompletion persistUpload'а) и план не остаются;
+        // finish тоже отклонён — задачу завершит живой воркер. Каталог папки на диске (mkdirs в
+        // FolderService.create) после отката пустой — уберёт tearDown, как у монолита.
+        val zip = bundle(
+            "refused",
+            pages = listOf(PageSpec("p0", "P0", "body", folderPath = listOf("bi-Book"))),
+            attachments = listOf(AttachmentSpec("pic.png", "diagram.png", byteArrayOf(1, 2, 3)))
+        )
+        val job = service.create(JobType.BUNDLE_IMPORT, mapOf("zipPath" to zip.toString()), OWNER)
+        // Отдельная tx: bump должен закоммититься ДО updateParams, а не в tx самой prepare.
+        // targetFolderId здесь null → isNull(): any() для UUID? создаёт mock в момент регистрации матчеров
+        // и стаб может не сработать на реальном вызове.
+        val bumpAttempt = TransactionTemplate(transactionManager).apply { propagationBehavior = TransactionDefinition.PROPAGATION_REQUIRES_NEW }
+        doAnswer { invocation ->
+            bumpAttempt.execute { jdbc.update("update jobs set attempt = attempt + 1 where id = ?", job.id) }
+            invocation.callRealMethod()
+        }.whenever(useCase).prepareStep(any(), any(), isNull(), any(), any())
+
+        runner.processDueNow()
+
+        val row = jobs.findById(job.id!!).orElseThrow()
+        assertThat(row.attempt).isEqualTo(2)
+        assertThat(row.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(row.result).isNull()
+        assertThat(row.error).isNull()
+        assertThat(row.lastCursor).isNull()
+        assertThat(row.progressDone).isZero()
+        assertThat(BundleImportPlan.fromParams(mapper, row.params)).isNull()
+        assertThat(row.params.path("zipPath").asText()).isEqualTo(zip.toString())
+        verifyNothingPrepared()
+        assertThat(jdbc.queryForObject("select count(*) from pages where slug like 'bi-%'", Int::class.java)).isZero()
+        assertThat(uploadedFiles()).isEmpty()
     }
 
     @Test
@@ -460,25 +605,29 @@ class BundleImportJobHandlerIntegrationTest {
 
     /**
      * Эмуляция попытки 1: prepare (реальный шаг, коммитится сам) + [pagesDone] страниц реальным шагом,
-     * затем в БД пишется состояние «упавшего» воркера: RUNNING, attempt 1, план в params, курсор
-     * (`pages:<last>` или [cursor]), истёкший lease.
+     * затем в БД пишется состояние «упавшего» воркера: RUNNING, attempt 1, план в params (с sha-256 zip'а,
+     * как ставит handler), курсор (`pages:<last>` | [cursor]), истёкший lease.
      */
     private fun simulateAttemptAfterPrepareAndPages(zip: Path, jobId: UUID, pagesDone: Int, cursor: String? = null) {
+        simulateCrashedAttempt(zip, jobId, pagesDone, cursor ?: if (pagesDone == 0) "prepare" else "pages:${pagesDone - 1}")
+    }
+
+    /** То же с явно заданным курсором — в т.ч. `null` (краш до updateCursor("prepare"): план есть, курсор пуст). */
+    private fun simulateCrashedAttempt(zip: Path, jobId: UUID, pagesDone: Int, cursor: String?) {
         val workDir = Files.createTempDirectory("mdwiki-bundle-job-")
         try {
             val manifest = useCase.unpack(Files.newInputStream(zip), workDir, Files.size(zip))
-            val plan = useCase.prepareStep(workDir, manifest, null, OWNER) {}
+            val plan = useCase.prepareStep(workDir, manifest, null, OWNER) {}.copy(zipSha256 = BundleImportPlan.sha256Of(zip))
             repeat(pagesDone) { index ->
                 useCase.importPageStep(plan, index, manifest, workDir, null, OWNER)
             }
-            val lastCursor = cursor ?: if (pagesDone == 0) "prepare" else "pages:${pagesDone - 1}"
             jdbc.update(
                 "update jobs set status = 'RUNNING', attempt = 1, started_at = now(), progress_total = ?, " +
                     "progress_done = ?, last_cursor = ?, lease_until = now() - interval '1 hour', " +
                     "params = params || ?::jsonb where id = ?",
                 1 + manifest.pages.size,
                 1 + pagesDone,
-                lastCursor,
+                cursor,
                 mapper.writeValueAsString(mapOf(BundleImportPlan.PLAN_KEY to plan.toJson(mapper))),
                 jobId
             )
@@ -564,6 +713,13 @@ class BundleImportJobHandlerIntegrationTest {
     private fun verifyNothingPrepared() {
         assertThat(jdbc.queryForObject("select count(*) from folders where name like 'bi-%'", Int::class.java)).isZero()
         assertThat(jdbc.queryForObject("select count(*) from attachments where original_name like 'bi-%'", Int::class.java)).isZero()
+    }
+
+    /** Файлы в `uploads/` content dir теста (вложение импорта пишет файл сюда). */
+    private fun uploadedFiles(): List<Path> {
+        val uploads = contentDir.resolve("uploads")
+        if (!Files.isDirectory(uploads)) return emptyList()
+        return Files.list(uploads).use { it.toList() }
     }
 
     /** Всё содержимое каталога (кроме самого корня) — в порядке удаления. */

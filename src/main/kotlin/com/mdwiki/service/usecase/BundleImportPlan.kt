@@ -3,6 +3,9 @@ package com.mdwiki.service.usecase
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.mdwiki.dto.BundleSlugRemap
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.MessageDigest
 import java.util.UUID
 
 /**
@@ -22,7 +25,14 @@ data class BundleImportPlan(
     /** Созданные папки subtree: путь сегментами (от targetFolderId) → id. */
     val folders: List<PlannedFolder>,
     /** Вложения: storedName в bundle → storedName загруженного файла (файлы, которых в zip не было, пропущены). */
-    val attachments: Map<String, String>
+    val attachments: Map<String, String>,
+    /**
+     * sha-256 zip'а на prepare — ставит [com.mdwiki.service.jobs.BundleImportJobHandler] (use case
+     * получает уже распакованный каталог). На resume сверяется с текущим файлом: тот же набор slug'ов,
+     * но другое содержимое (zip подменили между попытками) → FAILED. `null` в stored-плане — план без
+     * отпечатка, сверить нельзя → тоже отказ.
+     */
+    val zipSha256: String? = null
 ) {
     data class PlannedFolder(val path: List<String>, val id: UUID)
 
@@ -38,6 +48,20 @@ data class BundleImportPlan(
     companion object {
         /** Ключ плана в `jobs.params` — резервированное поле поверх пользовательских `zipPath`/`targetFolderId`. */
         const val PLAN_KEY = "plan"
+
+        /** Отпечаток zip'а для [zipSha256]: hex sha-256 файла (объём ≤ `mdwiki.bundle.max-size`). */
+        fun sha256Of(zip: Path): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            Files.newInputStream(zip).use { input ->
+                val buffer = ByteArray(8192)
+                while (true) {
+                    val n = input.read(buffer)
+                    if (n < 0) break
+                    digest.update(buffer, 0, n)
+                }
+            }
+            return digest.digest().joinToString("") { "%02x".format(it) }
+        }
 
         /** План из `jobs.params`; `null` — поля нет (fresh start, план ещё не записан). */
         fun fromParams(mapper: ObjectMapper, params: JsonNode): BundleImportPlan? {

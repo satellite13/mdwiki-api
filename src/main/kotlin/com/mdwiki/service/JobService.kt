@@ -10,6 +10,7 @@ import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.service.jobs.JobHandler
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
@@ -156,9 +157,18 @@ class JobService(
     /**
      * Терминальный переход; `false`, если задача уже завершена, attempt устарел (поздний zombie-handler)
      * либо из QUEUED приходит не-FAILED статус (незапускавшаяся задача не может SUCCEEDED/CANCELLED).
+     * [stripParamKeys] — чекпоинты handler'а ([JobHandler.checkpointParamKeys]), которые снимаются из
+     * `params` этим же UPDATE: после terminal-перехода resume невозможен, а params грузится eagerly.
      */
     @Transactional
-    fun finish(id: UUID, attempt: Int, status: JobStatus, result: JsonNode? = null, error: String? = null): Boolean {
+    fun finish(
+        id: UUID,
+        attempt: Int,
+        status: JobStatus,
+        result: JsonNode? = null,
+        error: String? = null,
+        stripParamKeys: Set<String> = emptySet()
+    ): Boolean {
         require(status.isTerminal) { "finish() requires a terminal job status, got $status" }
         return claims.finish(
             id,
@@ -166,7 +176,8 @@ class JobService(
             status,
             result?.let(mapper::writeValueAsString),
             error?.take(MAX_ERROR_LENGTH),
-            PersistentInstant.now()
+            PersistentInstant.now(),
+            stripParamKeys
         )
     }
 

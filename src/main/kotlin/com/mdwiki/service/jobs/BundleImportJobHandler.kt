@@ -3,6 +3,7 @@ package com.mdwiki.service.jobs
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
+import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.dto.BundleManifest
 import com.mdwiki.model.JobType
 import com.mdwiki.service.BundleService
@@ -33,9 +34,12 @@ import java.util.UUID
  * Resumable по плану ([BundleImportPlan]): распределение slug'ов и имена папок зависят от состояния БД
  * на момент prepare, поэтому план чекпоинтится в `jobs.params` ТЕМ ЖЕ коммитом, что и данные prepare
  * ([JobHandle.updateParams] внутри tx шага), и попытка после recovery продолжает по нему — страницы до
- * курсора не переобрабатываются, остальные получают те же slug'и и папки. Шаг страницы идемпотентен:
- * страница с целевым slug и тем же содержимым (создана прошлой попыткой, курсор не успел записаться) →
- * `skipped`, без дубля. Zip, не совпадающий с планом (файл подменили между попытками) → FAILED.
+ * курсора не переобрабатываются, остальные получают те же slug'и и папки. План в params — и есть
+ * признак «prepare закоммичен»: пустой курсор при наличии плана — окно между prepare-tx и
+ * `updateCursor("prepare")` — продолжаем по плану, а не с нуля. Шаг страницы идемпотентен: страница с
+ * целевым slug и тем же содержимым (создана прошлой попыткой, курсор не успел записаться) → `skipped`,
+ * без дубля. Zip, не совпадающий с планом (sha-256 и/или набор slug'ов — файл подменили между попытками)
+ * → FAILED. После terminal-перехода план снимается из params ([checkpointParamKeys]).
  *
  * Контракт (по образцу [FullSyncJobHandler]):
  * - кооперативная отмена между страницами: созданное остаётся (страницы, папки subtree, вложения);
@@ -45,25 +49,31 @@ import java.util.UUID
  *   прерывает импорт — `appendError(slug, message)`, failed++, continue; message — класс исключения +
  *   slug: message файловых исключений — абсолютный путь, а `per_item_errors` виден owner'у; полная
  *   причина — в WARN-логе. Падение unpack/prepare — FAILED без частичных данных (обе вне БД / атомарны);
- * - прогресс и result attempt-скоупеды (как у REINDEX_ALL/FULL_SYNC): counters описывают текущую попытку;
- *   result — надмножество `BundleImportResponse`: `{total, createdPages, createdFolders, remappedSlugs,
- *   attachments, skipped, failed, errors}`; `remappedSlugs` берётся из плана (это отображение, стабильное
- *   между попытками, а не счётчик), `errors` — строки этой попытки в формате монолита.
+ * - прогресс и result attempt-скоупеды (как у REINDEX_ALL/FULL_SYNC): counters описывают текущую попытку
+ *   (prepare считается сделанным, если продолжаем по плану); result — надмножество
+ *   `BundleImportResponse`: `{total, createdPages, createdFolders, remappedSlugs, attachments, skipped,
+ *   failed, errors, errorsOmitted}`; `createdFolders`/`remappedSlugs`/`attachments` — факты импорта из
+ *   плана (стабильны между попытками, а не счётчики), `errors` — строки этой попытки в формате монолита,
+ *   не длиннее `per-item-errors-cap` (result каждой задачи отдаёт JobService.list()), скрытые — в
+ *   `errorsOmitted`.
  */
 @Component
 class BundleImportJobHandler(
     private val useCase: ImportBundleUseCase,
     private val bundleService: BundleService,
-    private val mapper: ObjectMapper
+    private val mapper: ObjectMapper,
+    private val config: JobsRunnerConfig
 ) : JobHandler {
 
     override val type: JobType = JobType.BUNDLE_IMPORT
+
+    /** План — чекпоинт попытки: после terminal-перехода resume невозможен, runner снимает его из params. */
+    override val checkpointParamKeys: Set<String> = setOf(BundleImportPlan.PLAN_KEY)
 
     /** Отказ чекпоинта плана внутри tx prepare: воркер superseded — шаг откатывается целиком. */
     private class CheckpointRefused : RuntimeException()
 
     private class Counters {
-        var prepared = false
         var created = 0
         var skipped = 0
         var failed = 0
@@ -89,22 +99,24 @@ class BundleImportJobHandler(
         try {
             // Только IO и парсинг, вне tx: распаковка + manifest; размер проверяется до и в процессе
             val manifest = useCase.unpack(Files.newInputStream(zipPath), workDir, Files.size(zipPath))
+            // Отпечаток zip'а: в план на prepare, сверка на resume (после unpack — размер уже проверен)
+            val zipSha256 = BundleImportPlan.sha256Of(zipPath)
             val total = 1 + manifest.pages.size
             // Начальный heartbeat; false — воркер уже superseded: тихо выйти, finish сделает раннер
             if (!handle.progress(done = 0, total, currentItem = null)) return
 
             val counters = Counters()
-            val cursor = parseCursor(handle.cursor)
-            val plan = when (cursor) {
-                Cursor.Fresh -> prepare(handle, workDir, manifest, targetFolderId, total, counters) ?: return
-                else -> {
-                    // resume: prepare выполнен прошлой попыткой, план — в params; повторный prepare дал бы
-                    // другие папки/slug'и (коллизии с уже созданным) — поэтому никогда не пересчитываем
-                    BundleImportPlan.fromParams(mapper, params)
-                        ?: throw IllegalArgumentException("Stored job params have no import plan for a resumed attempt")
-                }
+            val cursor = parseCursor(handle.cursor, params)
+            val plan = if (cursor == Cursor.Fresh) {
+                prepare(handle, workDir, manifest, targetFolderId, total, counters, zipSha256) ?: return
+            } else {
+                // resume: prepare выполнен прошлой попыткой, план — в params; повторный prepare дал бы
+                // другие папки/slug'и (коллизии с уже созданным) — поэтому никогда не пересчитываем
+                if (cursor == Cursor.Prepared) counters.done = 1 // prepare закоммичен вместе с планом
+                BundleImportPlan.fromParams(mapper, params)
+                    ?: throw IllegalArgumentException("Stored job params have no import plan for a resumed attempt")
             }
-            requirePlanMatches(plan, manifest)
+            requirePlanMatches(plan, manifest, zipSha256)
 
             val from = (cursor as? Cursor.Pages)?.let { it.lastIndex + 1 } ?: 0
             for (index in from until manifest.pages.size) {
@@ -136,6 +148,7 @@ class BundleImportJobHandler(
     /**
      * Prepare + чекпоинт плана одним коммитом (папки/вложения и `jobs.params.plan` либо есть оба, либо
      * ничего), затем прогресс и курсор `prepare`. `null` — воркер superseded: продолжать нельзя.
+     * [zipSha256] — в план: на resume сверяется с текущим файлом.
      */
     private fun prepare(
         handle: JobHandle,
@@ -143,17 +156,18 @@ class BundleImportJobHandler(
         manifest: BundleManifest,
         targetFolderId: UUID?,
         total: Int,
-        counters: Counters
+        counters: Counters,
+        zipSha256: String
     ): BundleImportPlan? {
         val plan = try {
-            useCase.prepareStep(workDir, manifest, targetFolderId, handle.ownerUsername) { plan ->
-                if (!handle.updateParams(withPlan(handle.params, plan))) throw CheckpointRefused()
-            }
+            useCase.prepareStep(workDir, manifest, targetFolderId, handle.ownerUsername) { prepared ->
+                val fingerprinted = prepared.copy(zipSha256 = zipSha256)
+                if (!handle.updateParams(withPlan(handle.params, fingerprinted))) throw CheckpointRefused()
+            }.copy(zipSha256 = zipSha256)
         } catch (_: CheckpointRefused) {
             log.info("Bundle import job {}: plan checkpoint refused — worker is stale, prepare rolled back", handle.jobId)
             return null
         }
-        counters.prepared = true
         counters.done = 1
         log.info(
             "Bundle import job {}: prepared {} folders, {} attachments for {} pages",
@@ -167,9 +181,12 @@ class BundleImportJobHandler(
     private fun withPlan(params: JsonNode, plan: BundleImportPlan): ObjectNode =
         params.deepCopy<ObjectNode>().set(BundleImportPlan.PLAN_KEY, plan.toJson(mapper))
 
-    /** Zip должен соответствовать плану: тот же набор slug'ов страниц (файл подменили между попытками). */
-    private fun requirePlanMatches(plan: BundleImportPlan, manifest: BundleManifest) {
-        if (plan.slugMap.keys != manifest.pages.map { it.slug }.toSet()) {
+    /**
+     * Zip должен соответствовать плану: тот же sha-256 (тот же набор slug'ов, но другое содержимое — файл
+     * подменили между попытками; план без отпечатка — сверить нельзя) и тот же набор slug'ов страниц.
+     */
+    private fun requirePlanMatches(plan: BundleImportPlan, manifest: BundleManifest, zipSha256: String) {
+        if (plan.zipSha256 != zipSha256 || plan.slugMap.keys != manifest.pages.map { it.slug }.toSet()) {
             throw IllegalArgumentException("Bundle does not match the stored import plan (zip changed since the import started)")
         }
     }
@@ -186,20 +203,26 @@ class BundleImportJobHandler(
         return handle.appendError(slug, message)
     }
 
-    /** Надмножество BundleImportResponse(createdPages, createdFolders, remappedSlugs, attachments, errors). */
+    /**
+     * Надмножество BundleImportResponse(createdPages, createdFolders, remappedSlugs, attachments, errors):
+     * `createdFolders`/`attachments`/`remappedSlugs` — факты импорта из плана (стабильны между попытками);
+     * `errors` — как `per_item_errors`, не длиннее [JobsRunnerConfig.perItemErrorsCap] (result каждой
+     * задачи отдаёт JobService.list()), скрытые — в `errorsOmitted`.
+     */
     private fun result(total: Int, plan: BundleImportPlan, counters: Counters): ObjectNode =
         mapper.createObjectNode()
             .put("total", total)
             .put("createdPages", counters.created)
-            .put("createdFolders", if (counters.prepared) plan.folders.size else 0)
-            .put("attachments", if (counters.prepared) plan.attachments.size else 0)
+            .put("createdFolders", plan.folders.size)
+            .put("attachments", plan.attachments.size)
             .put("skipped", counters.skipped)
             .put("failed", counters.failed)
+            .put("errorsOmitted", (counters.errors.size - config.perItemErrorsCap).coerceAtLeast(0))
             .apply {
                 putArray("remappedSlugs").apply {
                     plan.remappedSlugs().forEach { add(mapper.createObjectNode().put("from", it.from).put("to", it.to)) }
                 }
-                putArray("errors").apply { counters.errors.forEach { add(it) } }
+                putArray("errors").apply { counters.errors.take(config.perItemErrorsCap).forEach { add(it) } }
             }
 
     private fun requiredParam(params: JsonNode, name: String): String {
@@ -221,9 +244,16 @@ class BundleImportJobHandler(
         }
     }
 
-    /** Курсор `prepare` | `pages:<index>`; повреждённое значение падает FAILED без интерполяции значения. */
-    private fun parseCursor(cursor: String?): Cursor {
-        if (cursor.isNullOrBlank()) return Cursor.Fresh
+    /**
+     * Курсор `prepare` | `pages:<index>`. Пустой курсор — `Fresh` только если плана в params нет: план
+     * чекпоинтится ТЕМ ЖЕ коммитом, что данные prepare, поэтому «план есть, курсор пуст» — окно между
+     * prepare-tx и `updateCursor("prepare")` (kill/краш) → `Prepared`; повторный prepare в этом окне дал бы
+     * «Book (2)» и вторые копии вложений. Повреждённое значение падает FAILED без интерполяции значения.
+     */
+    private fun parseCursor(cursor: String?, params: JsonNode): Cursor {
+        if (cursor.isNullOrBlank()) {
+            return if (params.has(BundleImportPlan.PLAN_KEY)) Cursor.Prepared else Cursor.Fresh
+        }
         if (cursor == PREPARE_CURSOR) return Cursor.Prepared
         val index = cursor.takeIf { it.startsWith(PAGES_CURSOR_PREFIX) }?.removePrefix(PAGES_CURSOR_PREFIX)?.toIntOrNull()
         if (index == null || index < 0) {

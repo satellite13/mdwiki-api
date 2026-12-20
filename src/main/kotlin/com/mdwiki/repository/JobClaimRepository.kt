@@ -246,6 +246,10 @@ class JobClaimRepository(
      *
      * `cancel_requested` вычисляется из итогового статуса: CANCELLED фиксирует флаг кооперативной
      * отмены, поздний SUCCEEDED/FAILED его снимает.
+     *
+     * [stripParamKeys] — чекпоинты handler'а, снимаемые из `params` тем же UPDATE (`jsonb - text[]`;
+     * пустой список → `string_to_array('', ',')` = `{}` → params без изменений): после terminal-перехода
+     * resume невозможен, а `Job.params` грузится eagerly в list/get. Ключи — короткие идентификаторы без `,`.
      */
     fun finish(
         id: UUID,
@@ -253,16 +257,18 @@ class JobClaimRepository(
         status: JobStatus,
         resultJson: String?,
         error: String?,
-        finishedAt: Instant
+        finishedAt: Instant,
+        stripParamKeys: Set<String> = emptySet()
     ): Boolean = jdbc.update(
         """
         UPDATE jobs
         SET status = ?, finished_at = ?, lease_until = NULL, result = ?::jsonb, error = ?,
-            cancel_requested = (? = 'CANCELLED')
+            cancel_requested = (? = 'CANCELLED'), params = params - string_to_array(?, ',')
         WHERE id = ? AND attempt = ?
           AND (status = 'RUNNING' OR (status = 'QUEUED' AND ? = 'FAILED'))
         """.trimIndent(),
-        status.name, Timestamp.from(finishedAt), resultJson, error, status.name, id, attempt, status.name
+        status.name, Timestamp.from(finishedAt), resultJson, error, status.name, stripParamKeys.joinToString(","),
+        id, attempt, status.name
     ) == 1
 
     /**
