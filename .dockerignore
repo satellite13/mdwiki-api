@@ -1,5 +1,6 @@
 .git
 .gradle
+.kotlin
 build
 .idea
 *.iml
@@ -7,3 +8,7 @@ deploy
 scripts
 values-*.yaml
 .claude
+.env
+.DS_Store
+META-INF
+wiki-content

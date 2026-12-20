@@ -8,3 +8,4 @@ wiki-content/
 .kotlin/
 values-*.yaml
 .DS_Store
+META-INF/
