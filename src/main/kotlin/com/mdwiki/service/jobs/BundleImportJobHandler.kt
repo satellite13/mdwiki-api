@@ -159,11 +159,15 @@ class BundleImportJobHandler(
         counters: Counters,
         zipSha256: String
     ): BundleImportPlan? {
+        // prepareStep возвращает план без отпечатка (тот же инстанс, что пришёл в onPlan): план с
+        // zipSha256 собирается один раз в колбэке и переиспользуется как результат шага.
+        lateinit var fingerprinted: BundleImportPlan
         val plan = try {
             useCase.prepareStep(workDir, manifest, targetFolderId, handle.ownerUsername) { prepared ->
-                val fingerprinted = prepared.copy(zipSha256 = zipSha256)
+                fingerprinted = prepared.copy(zipSha256 = zipSha256)
                 if (!handle.updateParams(withPlan(handle.params, fingerprinted))) throw CheckpointRefused()
-            }.copy(zipSha256 = zipSha256)
+            }
+            fingerprinted
         } catch (_: CheckpointRefused) {
             log.info("Bundle import job {}: plan checkpoint refused — worker is stale, prepare rolled back", handle.jobId)
             return null

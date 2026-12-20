@@ -452,10 +452,10 @@ class FullSyncJobHandlerIntegrationTest {
     fun `pages whose files live under ANOTHER content dir are never orphans - job, fullSync and reconcile leave pages and folders alone`() {
         // Другой контекст того же Postgres'а (общая тестовая БД): абсолютные filePath под ЧУЖИМ корнем —
         // обычная страница в чужой папке, PKM-путь `.pkm/…` чужого корня (isPkmPath считает от своего
-        // корня → не PKM) и DB-only строка (окно между commit и after-commit write). Скан видит только
-        // свой корень, поэтому «нет в скане» для них — не орфанальность: до гварда по content dir
-        // fullSync/reconcile hard-делили их, а reconcile подрезал чужую папку (флейк
-        // PkmUserDeletionIntegrationTest).
+        // корня → не PKM) и строка с ещё не записанным файлом (окно между commit и after-commit write:
+        // путь под чужим корнем, самого файла на диске пока нет). Скан видит только свой корень,
+        // поэтому «нет в скане» для них — не орфанальность: до гварда по content dir fullSync/reconcile
+        // hard-делили их, а reconcile подрезал чужую папку (флейк PkmUserDeletionIntegrationTest).
         prefix = "fs-${UUID.randomUUID()}"
         val foreignRoot = Files.createTempDirectory("mdwiki-foreign-content-")
         try {
@@ -467,6 +467,14 @@ class FullSyncJobHandlerIntegrationTest {
             pages.saveAndFlush(newOrphan("shared").apply { filePath = foreignShared.absolutePath; folder = foreignFolder })
             pages.saveAndFlush(newOrphan("capture").apply { filePath = foreignPkm.toString() })
             pages.saveAndFlush(newOrphan("pending").apply { filePath = foreignRoot.resolve("$prefix-pending.md").toString() })
+            // Вложенное чужое дерево P→C: у P прямых страниц нет, страница только в C. Skip в
+            // pruneMissingFolders обязан распространяться на предков: иначе C пропускается (чужая страница),
+            // а P — нет (прямых страниц нет) → delete(P) при persistent C, ссылающемся на P →
+            // TransientPropertyValueException на flush и откат всего reconcile (в
+            // scheduleReconcileFromDisk он идёт внутри transactionTemplate).
+            val foreignParent = folders.saveAndFlush(Folder(name = "fs-foreign-parent-${UUID.randomUUID()}"))
+            val foreignChild = folders.saveAndFlush(Folder(name = "fs-foreign-child-${UUID.randomUUID()}", parent = foreignParent))
+            pages.saveAndFlush(newOrphan("nested").apply { filePath = foreignRoot.resolve("$prefix-nested.md").toString(); folder = foreignChild })
             newOrphan("gone")
             write("a", "# A\nbody")
             val job = service.create(JobType.FULL_SYNC, emptyMap(), "alice")
@@ -484,8 +492,11 @@ class FullSyncJobHandlerIntegrationTest {
             assertThat(pages.findBySlug("$prefix-shared")).isNotNull()
             assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
             assertThat(pages.findBySlug("$prefix-pending")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-nested")).isNotNull()
             verify(engine, never()).removeMissingPage(
-                argThat<Page> { slug == "$prefix-shared" || slug == "$prefix-capture" || slug == "$prefix-pending" }
+                argThat<Page> {
+                    slug == "$prefix-shared" || slug == "$prefix-capture" || slug == "$prefix-pending" || slug == "$prefix-nested"
+                }
             )
 
             // монолитный fullSync (POST /api/sync) и reconcile (watcher) — то же правило; папку чужого
@@ -495,8 +506,13 @@ class FullSyncJobHandlerIntegrationTest {
             assertThat(pages.findBySlug("$prefix-shared")).isNotNull()
             assertThat(pages.findBySlug("$prefix-capture")).isNotNull()
             assertThat(pages.findBySlug("$prefix-pending")).isNotNull()
+            assertThat(pages.findBySlug("$prefix-nested")).isNotNull()
             assertThat(folderNameOf("$prefix-shared")).isEqualTo(foreignFolder.name)
             assertThat(folders.findById(foreignFolder.id!!)).isPresent
+            // вложенное чужое дерево P→C: reconcile не падает (skip C помечает и P) и оставляет обе папки
+            assertThat(folders.findById(foreignParent.id!!)).isPresent
+            assertThat(folders.findById(foreignChild.id!!)).isPresent
+            assertThat(folderNameOf("$prefix-nested")).isEqualTo(foreignChild.name)
         } finally {
             foreignRoot.toFile().deleteRecursively()
         }

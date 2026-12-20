@@ -14,6 +14,7 @@ import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionTemplate
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.ScheduledFuture
@@ -213,7 +214,10 @@ class SyncService(
      * owner-scoped папки (PKM: каталог `.pkm/<owner>/…`) и папки, в которых лежат страницы с файлом
      * вне текущего корня ([WikiFileService.isUnderContentRoot]) — это дерево другого контекста того же
      * Postgres'а, и «каталога нет под нашим корнем» о нём ничего не говорит (до скоупинга reconcile
-     * подрезал его — вторая половина флейка PkmUserDeletionIntegrationTest).
+     * подрезал его — вторая половина флейка PkmUserDeletionIntegrationTest). Skip распространяется на
+     * всю цепочку предков: у родителя чужого subtree прямых страниц может не быть (P→C, страницы только
+     * в C), и без пометки P удалился бы — при persistent C, ссылающемся на P, это
+     * TransientPropertyValueException на flush и откат всего reconcile.
      */
     private fun pruneMissingFolders(): Int {
         val root = File(wikiProperties.contentDir).canonicalFile
@@ -235,11 +239,20 @@ class SyncService(
             .sortedByDescending { depth(it) }
 
         var pruned = 0
+        val skipped = HashSet<UUID>()
         for (folder in missing) {
+            if (folder.id in skipped) continue
             if (!resolveFolderDirectoryOnDisk(folder, root).exists()) {
                 val pages = pageRepository.findByFolderId(folder.id!!)
                 if (pages.any { !wikiFileService.isUnderContentRoot(it.filePath) }) {
                     log.info("Sync: skip prune folder '{}'; its pages live under another content dir", folder.name)
+                    // Помечаем всю цепочку предков: parent без прямых страниц иначе удалился бы, пока
+                    // persistent потомок ссылается на него (TransientPropertyValueException на flush).
+                    var ancestor: Folder? = folder
+                    while (ancestor != null) {
+                        ancestor.id?.let(skipped::add)
+                        ancestor = ancestor.parent
+                    }
                     continue
                 }
                 for (p in pages) {
