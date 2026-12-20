@@ -193,10 +193,11 @@ Optional `scope`. Requires EDITOR/ADMIN (via the owner's MCP API key).
 | `attachments:upload` | `POST /api/attachments` only |
 | `bundles:export` | `POST /api/bundles/preview` and `POST /api/bundles/export` |
 | `bundles:import` | `POST /api/bundles/import` only |
+| `jobs:cancel` | `POST /api/jobs/{id}/cancel` only (cancel own background job) |
 
 Response: `token`, `tokenType`, `scope`, `expiresAt`, `expiresInSeconds`, `usage`.
 
-Scopes live in the `JwtScopes` registry (scope → method+path). Any other path → 403.
+Scopes live in the `JwtScopes` registry (scope → method+path; `{id}` matches one path segment). Any other path → 403.
 
 For large images: `wiki_auth_token(scope=attachments:upload)` → `POST /api/attachments` (multipart `file`, optional `pageId`). Small files still go through `wiki_upload` (base64).
 

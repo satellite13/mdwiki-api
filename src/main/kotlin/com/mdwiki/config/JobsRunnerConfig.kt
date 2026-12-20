@@ -5,8 +5,9 @@ import org.springframework.boot.context.properties.ConfigurationProperties
 import org.springframework.validation.annotation.Validated
 
 /**
- * Конфиг раннера jobs (`mdwiki.jobs.*`) — один источник правды для [com.mdwiki.service.JobService]
- * и [com.mdwiki.service.jobs.JobRunner] (вместо разрозненных @Value).
+ * Конфиг jobs (`mdwiki.jobs.*`) — один источник правды для [com.mdwiki.service.JobService],
+ * [com.mdwiki.service.jobs.JobRunner] (вместо разрозненных @Value), SSE-стримов прогресса
+ * ([com.mdwiki.controller.JobEventsController]) и retention ([com.mdwiki.service.jobs.JobRetentionTask]).
  *
  * Числовые поля валидируются при биндинге ([Positive]): без проверки отрицательный runnerThreads
  * ронял бы старт приложения непонятным IllegalArgumentException из newFixedThreadPool, а
@@ -36,5 +37,15 @@ data class JobsRunnerConfig(
      * В интеграционных тестах выключается глобально (MDWikiJobsStartupEnabled=false),
      * чтобы общий контекст не разбирал очереди чужих тестов.
      */
-    val startupEnabled: Boolean = true
+    val startupEnabled: Boolean = true,
+    /**
+     * Таймаут SSE-стрима `GET /api/jobs/{id}/events` в секундах: контейнер закрывает соединение
+     * по истечении, клиент переподписывается. Конечный таймаут вместо «вечного» (0) — стрим
+     * нельзя держать бесконечно, даже если клиент ушёл без дисконнекта.
+     */
+    @field:Positive val sseTimeoutSeconds: Long = 1800,
+    /** Лимит одновременно открытых SSE-стримов на пользователя; превышение → 503 + Retry-After. */
+    @field:Positive val sseMaxStreamsPerUser: Int = 8,
+    /** Retention: завершённые задачи, завершившиеся раньше чем N дней назад, удаляются раз в день. */
+    @field:Positive val retentionDays: Int = 30
 )

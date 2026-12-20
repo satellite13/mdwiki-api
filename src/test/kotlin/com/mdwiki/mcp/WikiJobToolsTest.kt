@@ -3,6 +3,7 @@ package com.mdwiki.mcp
 import com.mdwiki.dto.JobPerItemError
 import com.mdwiki.dto.JobProgress
 import com.mdwiki.dto.JobResponse
+import com.mdwiki.error.ConflictException
 import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
@@ -31,6 +32,8 @@ import java.util.UUID
 /**
  * MCP job-тулы поверх JobService (мок сервиса; тула вызываются напрямую):
  * - RBAC через McpSupport (username + ADMIN из SecurityContextHolder);
+ * - cancel: делегирование в requestCancel (isAdmin из контекста), 409 завершённой и 404 чужой —
+ *   MCP-ошибки теми же исключениями, что и REST;
  * - wait-семантика: терминальный статус до таймаута → waited=false + финальный DTO,
  *   таймаут → waited=true + последний снапшот;
  * - границы параметров: wait-окно 0..120, limit passthrough (окно 1..200 держит JobService),
@@ -46,6 +49,7 @@ class WikiJobToolsTest {
     private val reindex = WikiReindexAllTool(jobService)
     private val statusTool = WikiJobStatusTool(jobService)
     private val waitTool = WikiJobWaitTool(jobService)
+    private val cancelTool = WikiJobCancelTool(jobService)
     private val listTool = WikiJobsListTool(jobService)
 
     private val jobId = UUID.randomUUID()
@@ -164,6 +168,69 @@ class WikiJobToolsTest {
     }
 
     @Test
+    fun `wiki_job_cancel of a QUEUED job returns the CANCELLED snapshot`() {
+        whenever(jobService.requestCancel(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.CANCELLED, finishedAt = Instant.parse("2026-12-20T00:00:01Z")))
+
+        val result = cancelTool.cancel(jobId.toString())
+
+        assertThat(result).containsEntry("id", jobId.toString()).containsEntry("status", "CANCELLED")
+        assertThat(result["finishedAt"]).isEqualTo("2026-12-20T00:00:01Z")
+        verify(jobService).requestCancel(jobId, "alice", true)
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `wiki_job_cancel of a RUNNING job reports cancelRequested while the status stays RUNNING`() {
+        whenever(jobService.requestCancel(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.RUNNING, cancelRequested = true, progress = JobProgress(10, 4, 0)))
+
+        val result = cancelTool.cancel(jobId.toString())
+
+        assertThat(result).containsEntry("status", "RUNNING").containsEntry("cancelRequested", true)
+        assertThat(result["progress"]).isEqualTo(mapOf("total" to 10, "done" to 4, "failed" to 0))
+    }
+
+    @Test
+    fun `wiki_job_cancel of a finished job is an MCP error with the 409 message`() {
+        whenever(jobService.requestCancel(eq(jobId), eq("alice"), eq(true)))
+            .thenThrow(ConflictException("Job already finished with status SUCCEEDED"))
+
+        assertThatThrownBy { cancelTool.cancel(jobId.toString()) }
+            .isInstanceOf(ConflictException::class.java)
+            .hasMessageContaining("already finished")
+    }
+
+    @Test
+    fun `wiki_job_cancel of a foreign job is a 404 error for a non-admin and goes through for ADMIN`() {
+        SecurityContextHolder.getContext().authentication =
+            TestingAuthenticationToken("bob", "n/a", "ROLE_READER")
+        whenever(jobService.requestCancel(eq(jobId), eq("bob"), eq(false)))
+            .thenThrow(NotFoundException("Job not found"))
+
+        assertThatThrownBy { cancelTool.cancel(jobId.toString()) }
+            .isInstanceOf(NotFoundException::class.java)
+        verify(jobService).requestCancel(jobId, "bob", false)
+
+        // ADMIN отменяет чужую задачу тем же тулом: isAdmin=true уходит в сервис ровно как в REST
+        SecurityContextHolder.getContext().authentication =
+            TestingAuthenticationToken("alice", "n/a", "ROLE_ADMIN")
+        whenever(jobService.requestCancel(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.RUNNING, cancelRequested = true))
+
+        assertThat(cancelTool.cancel(jobId.toString())).containsEntry("cancelRequested", true)
+        verify(jobService).requestCancel(jobId, "alice", true)
+    }
+
+    @Test
+    fun `wiki_job_cancel rejects an invalid uuid before touching the service`() {
+        assertThatThrownBy { cancelTool.cancel("not-a-uuid") }
+            .isInstanceOf(IllegalArgumentException::class.java)
+            .hasMessageContaining("Invalid UUID")
+        verifyNoInteractions(jobService)
+    }
+
+    @Test
     fun `wiki_job_wait returns final snapshot with waited=false when job is already terminal`() {
         whenever(jobService.get(eq(jobId), eq("alice"), eq(true)))
             .thenReturn(jobResponse(jobId, JobStatus.SUCCEEDED, progress = JobProgress(7, 7, 0)))
@@ -269,7 +336,8 @@ class WikiJobToolsTest {
         progress: JobProgress = JobProgress(0, 0, 0),
         currentItem: String? = null,
         error: String? = null,
-        perItemErrors: List<JobPerItemError>? = null
+        perItemErrors: List<JobPerItemError>? = null,
+        finishedAt: Instant? = null
     ) = JobResponse(
         id = id,
         type = JobType.REINDEX_ALL,
@@ -280,7 +348,7 @@ class WikiJobToolsTest {
         currentItem = currentItem,
         createdAt = Instant.parse("2026-12-20T00:00:00Z"),
         startedAt = null,
-        finishedAt = null,
+        finishedAt = finishedAt,
         error = error,
         result = null,
         perItemErrors = perItemErrors

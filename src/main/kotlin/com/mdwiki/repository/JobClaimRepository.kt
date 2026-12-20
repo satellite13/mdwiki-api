@@ -245,4 +245,15 @@ class JobClaimRepository(
         """.trimIndent(),
         status.name, Timestamp.from(finishedAt), resultJson, error, status.name, id, attempt, status.name
     ) == 1
+
+    /**
+     * Retention ([com.mdwiki.service.jobs.JobRetentionTask]): удаляет terminal-задачи, завершившиеся
+     * раньше [cutoff]. Возраст считается по `finished_at`, который у terminal-задачи проставляют все
+     * три пути завершения ([finish], `JobService.requestCancel` из QUEUED, [requeueExpired]); QUEUED/RUNNING
+     * не попадают под правило по статусу. Возвращает число удалённых строк.
+     */
+    fun deleteTerminalFinishedBefore(cutoff: Instant): Int = jdbc.update(
+        "DELETE FROM jobs WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND finished_at < ?",
+        Timestamp.from(cutoff)
+    )
 }

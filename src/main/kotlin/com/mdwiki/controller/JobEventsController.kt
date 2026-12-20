@@ -1,9 +1,12 @@
 package com.mdwiki.controller
 
+import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.dto.JobResponse
 import com.mdwiki.error.NotFoundException
 import com.mdwiki.service.JobService
 import org.slf4j.LoggerFactory
+import org.springframework.http.HttpHeaders
+import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
 import org.springframework.security.core.Authentication
@@ -14,7 +17,9 @@ import org.springframework.web.servlet.mvc.method.annotation.SseEmitter
 import tools.jackson.databind.json.JsonMapper
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * SSE-стрим прогресса одной задачи: `GET /api/jobs/{id}/events` (Этап 4).
@@ -34,6 +39,16 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - клиентский дисконнект/таймаут/ошибка → onCompletion/onTimeout/onError снимают подписку
  *   через флаг [cancelled], поллер перестаёт читать `jobs`.
  *
+ * Эксплуатационные лимиты (Этап 5):
+ * - таймаут emitter'а конечный ([JobsRunnerConfig.sseTimeoutSeconds]): по истечении контейнер
+ *   закрывает соединение (onTimeout), клиент переподписывается — «вечных» стримов нет;
+ * - параллельных стримов на пользователя не больше [JobsRunnerConfig.sseMaxStreamsPerUser],
+ *   превышение → 503 + `Retry-After` (без тела — см. 404 ниже). Слот снимается ровно один раз
+ *   (`release` идемпотентен): колбэки контейнера не однократны и приходят в разных сочетаниях
+ *   (timeout → completion, error без completion), а complete() до инициализации стрима вовсе
+ *   не вешает колбэки (см. [acquireStream]) — поэтому явные выходы контроллера и выход поллера
+ *   снимают слот сами.
+ *
  * 404 отдаётся пустым телом (как в [EventsController]): JSON-ошибку нельзя согласовать с
  * `Accept: text/event-stream` — ExceptionHandler дал бы HttpMediaTypeNotAcceptableException (406).
  */
@@ -41,10 +56,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 class JobEventsController(
     private val jobService: JobService,
     /** Jackson 3 mapper — тот же, что Spring MVC использует для HTTP-тел. */
-    private val wire: JsonMapper
+    private val wire: JsonMapper,
+    private val config: JobsRunnerConfig
 ) {
 
     private val log = LoggerFactory.getLogger(JobEventsController::class.java)
+
+    /** Открытые стримы по username; лимит — [JobsRunnerConfig.sseMaxStreamsPerUser]. */
+    private val activeStreams = ConcurrentHashMap<String, AtomicInteger>()
 
     @GetMapping("/api/jobs/{id}/events", produces = [MediaType.TEXT_EVENT_STREAM_VALUE])
     fun events(@PathVariable id: UUID, auth: Authentication): ResponseEntity<SseEmitter> {
@@ -58,11 +77,18 @@ class JobEventsController(
             return ResponseEntity.notFound().build()
         }
 
-        val emitter = SseEmitter(0L) // 0 = без таймаута контейнера, дисконнект ловят колбэки
+        // Слот занимается после RBAC: 404 не расходует лимит и не раскрывает его чужим jobId.
+        val release = acquireStream(requester) ?: return tooManyStreams()
+
+        val emitter = SseEmitter(config.sseTimeoutSeconds * 1000)
         val cancelled = AtomicBoolean(false)
-        emitter.onCompletion { cancelled.set(true) }
-        emitter.onTimeout { cancelled.set(true) }
-        emitter.onError { cancelled.set(true) }
+        fun close() {
+            cancelled.set(true)
+            release()
+        }
+        emitter.onCompletion { close() }
+        emitter.onTimeout { close() }
+        emitter.onError { close() }
 
         // Первый снапшот — сразу при подписке.
         var lastJson = try {
@@ -71,22 +97,34 @@ class JobEventsController(
             json
         } catch (_: IOException) {
             emitter.complete()
+            release()
             return okStream(emitter)
         } catch (_: IllegalStateException) {
             // Гонка с MVC-complete (onError снял cancelled / MVC закрыл ответ между тиком и send):
             // это штатный путь дисконнекта, не ошибка — complete() идемпотентен, стрим уже закрыт.
             emitter.complete()
+            release()
             return okStream(emitter)
         }
 
         if (first.status.isTerminal) {
             // Завершённая задача: один снапшот + end, без поллера и висящего соединения.
+            // Слот снимаем сами: complete() до возврата emitter'а не вешает колбэки на DeferredResult.
             finishStream(emitter, lastJson)
+            release()
             return okStream(emitter)
         }
 
         Thread(
-            { pollUntilTerminal(id, requester, isAdmin, emitter, cancelled, lastJson) },
+            {
+                try {
+                    pollUntilTerminal(id, requester, isAdmin, emitter, cancelled, lastJson)
+                } finally {
+                    // Поллер живёт, пока открыт стрим: любой его выход (терминал, дисконнект, timeout,
+                    // ошибка чтения) означает, что соединение закрыто или сломано — слот свободен.
+                    release()
+                }
+            },
             "job-events-$id"
         ).apply { isDaemon = true }.start()
 
@@ -168,6 +206,28 @@ class JobEventsController(
         )
     )
 
+    /**
+     * Занимает слот стрима для [username]; `null` — лимит превышен. Возвращает идемпотентное снятие:
+     * слот снимают и колбэки контейнера, и явные выходы контроллера/поллера, поэтому декремент
+     * выполняется однократно (compareAndSet). Записи пользователей не удаляются: remove(key, counter)
+     * гонился бы с acquire того же counter'а и сбрасывал бы лимит.
+     */
+    private fun acquireStream(username: String): (() -> Unit)? {
+        val active = activeStreams.computeIfAbsent(username) { AtomicInteger(0) }
+        if (active.incrementAndGet() > config.sseMaxStreamsPerUser) {
+            active.decrementAndGet()
+            return null
+        }
+        val released = AtomicBoolean(false)
+        return { if (released.compareAndSet(false, true)) active.decrementAndGet() }
+    }
+
+    /** 503 без тела (как 404 выше) + `Retry-After`: клиент переподписывается, закрыв лишние стримы. */
+    private fun tooManyStreams(): ResponseEntity<SseEmitter> =
+        ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+            .header(HttpHeaders.RETRY_AFTER, RETRY_AFTER_SECONDS)
+            .build()
+
     private fun okStream(emitter: SseEmitter): ResponseEntity<SseEmitter> =
         ResponseEntity.ok().contentType(MediaType.TEXT_EVENT_STREAM).body(emitter)
 
@@ -180,5 +240,6 @@ class JobEventsController(
         private const val EVENT_SNAPSHOT = "snapshot"
         private const val EVENT_END = "end"
         private const val HEARTBEAT = "keepalive"
+        private const val RETRY_AFTER_SECONDS = "5"
     }
 }

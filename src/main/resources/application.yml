@@ -44,6 +44,12 @@ mdwiki:
     per-item-errors-cap: ${MDWIKI_JOBS_PER_ITEM_ERRORS_CAP:50}
     # В тестах выключен глобально (build.gradle test env), чтобы общий контекст не разбирал очереди чужих тестов.
     startup-enabled: ${MDWIKI_JOBS_STARTUP_ENABLED:true}
+    # SSE-стримы GET /api/jobs/{id}/events: конечный таймаут контейнера вместо вечного соединения
+    # и лимит параллельных стримов на пользователя (превышение → 503 + Retry-After).
+    sse-timeout-seconds: ${MDWIKI_JOBS_SSE_TIMEOUT_SECONDS:1800}
+    sse-max-streams-per-user: ${MDWIKI_JOBS_SSE_MAX_STREAMS_PER_USER:8}
+    # Retention: terminal-задачи (SUCCEEDED/FAILED/CANCELLED), завершившиеся раньше N дней, удаляются раз в день.
+    retention-days: ${MDWIKI_JOBS_RETENTION_DAYS:30}
   # Сколько строк стека писать в лог на одно исключение (logback LOG_EXCEPTION_CONVERSION_WORD)
   logging:
     stacktrace-max-lines: ${MDWIKI_LOG_STACKTRACE_LINES:16}

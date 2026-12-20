@@ -14,16 +14,17 @@ class WikiAuthTokenTool(
 
     @McpTool(
         name = "wiki_auth_token",
-        description = "Mint a short-lived scoped Bearer JWT for REST uploads that do not fit MCP. " +
+        description = "Mint a short-lived scoped Bearer JWT for REST calls that do not fit MCP. " +
             "scope=pages:import (default) → POST /api/pages/import (multipart files). " +
             "scope=attachments:upload → POST /api/attachments (multipart file). " +
             "scope=bundles:export → POST /api/bundles/preview or /api/bundles/export. " +
             "scope=bundles:import → POST /api/bundles/import (multipart zip). " +
+            "scope=jobs:cancel → POST /api/jobs/{id}/cancel (cancel own background job). " +
             "TTL ~10 minutes. Requires EDITOR or ADMIN."
     )
     fun mint(
         @McpToolParam(
-            description = "REST scope: pages:import (default), attachments:upload, bundles:export, bundles:import",
+            description = "REST scope: pages:import (default), attachments:upload, bundles:export, bundles:import, jobs:cancel",
             required = false
         )
         scope: String?

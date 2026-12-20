@@ -9,6 +9,7 @@ import org.springframework.mock.web.MockHttpServletResponse
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.authority.SimpleGrantedAuthority
 import org.springframework.security.core.context.SecurityContextHolder
+import java.util.UUID
 
 class ScopedJwtAuthorizationFilterTest {
 
@@ -105,6 +106,35 @@ class ScopedJwtAuthorizationFilterTest {
         val response = MockHttpServletResponse()
         filter.doFilter(request, response, MockFilterChain())
         assertEquals(200, response.status)
+        SecurityContextHolder.clearContext()
+    }
+
+    @Test
+    fun `jobs cancel token allows only POST jobs id cancel`() {
+        setAuth(JwtScopes.JOBS_CANCEL)
+        val id = "3f2a9c1e-0b7d-4e5f-9a8c-1234567890ab"
+
+        val cancel = MockHttpServletRequest("POST", "/api/jobs/$id/cancel")
+        cancel.servletPath = "/api/jobs/$id/cancel"
+        val cancelResponse = MockHttpServletResponse()
+        filter.doFilter(cancel, cancelResponse, MockFilterChain())
+        assertEquals(200, cancelResponse.status)
+
+        val otherIdValue = UUID.randomUUID().toString()
+        val otherId = MockHttpServletRequest("POST", "/api/jobs/$otherIdValue/cancel")
+        otherId.servletPath = "/api/jobs/$otherIdValue/cancel"
+        val otherIdResponse = MockHttpServletResponse()
+        filter.doFilter(otherId, otherIdResponse, MockFilterChain())
+        assertEquals(200, otherIdResponse.status)
+
+        for (forbidden in listOf("GET /api/jobs/$id/cancel", "POST /api/jobs", "POST /api/jobs/$id", "GET /api/jobs/$id/events", "POST /api/pages/import")) {
+            val (method, path) = forbidden.split(' ')
+            val request = MockHttpServletRequest(method, path)
+            request.servletPath = path
+            val response = MockHttpServletResponse()
+            filter.doFilter(request, response, MockFilterChain())
+            assertEquals(403, response.status, "forbidden: $forbidden")
+        }
         SecurityContextHolder.clearContext()
     }
 

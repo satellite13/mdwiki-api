@@ -6,8 +6,10 @@ import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
 import com.mdwiki.service.JobService
+import jakarta.servlet.AsyncEvent
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
+import org.mockito.kotlin.any
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
@@ -16,16 +18,21 @@ import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.http.MediaType
+import org.springframework.mock.web.MockAsyncContext
 import org.springframework.security.test.context.support.WithMockUser
+import org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.MvcResult
 import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import java.io.IOException
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
 
 /**
  * SSE `/api/jobs/{id}/events`: RBAC идентичен GET /api/jobs/{id} (чужая/несуществующая → 404),
@@ -33,6 +40,12 @@ import java.util.UUID
  * закрывает стрим одним снапшотом + end. Ожидание — по факту завершения асинхронного запроса
  * (emitter.complete() снимает asyncStarted, ждём его бounded-поллингом — latch-семантика,
  * не тайминг): мок [JobService] отдаёт статусы детерминированно, по порядку вызовов.
+ *
+ * Лимиты Этапа 5 (дефолтный конфиг контекста: 8 стримов на пользователя): открытые стримы
+ * держатся на latch (RUNNING, пока замкнут; CANCELLED после), поэтому «8 параллельных» и
+ * «девятый получает 503» — не тайминговые допущения, а состояние мока. Таймаут и дисконнект
+ * контейнера эмулируются стрельбой AsyncListener'а из MockAsyncContext — именно его регистрирует
+ * StandardServletAsyncWebRequest в реальном контейнере.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -137,12 +150,112 @@ class JobEventsControllerTest {
             .andExpect(status().isOk())
     }
 
-    private fun startStream(): MvcResult =
-        mockMvc.get("/api/jobs/$jobId/events") {
-            accept = MediaType.TEXT_EVENT_STREAM
-        }.andExpect {
-            request { asyncStarted() }
-        }.andReturn()
+    @Test
+    @WithMockUser(username = "crowd", roles = ["READER"])
+    fun `ninth parallel stream for one user is 503 with Retry-After and slots free up when streams end`() {
+        // 8 стримов держатся открытыми (RUNNING), пока замкнём latch; после — CANCELLED, каждый закрывается
+        val finish = CountDownLatch(1)
+        whenever(jobService.get(any(), eq("crowd"), eq(false))).thenAnswer { invocation ->
+            jobResponse(invocation.getArgument(0), if (finish.count == 0L) JobStatus.CANCELLED else JobStatus.RUNNING)
+        }
+        val open = (1..8).map { startStream(UUID.randomUUID()) }
+        var bystander: MvcResult? = null
+
+        try {
+            // лимит по умолчанию 8: девятый для того же пользователя — 503 + Retry-After, без тела, без async
+            mockMvc.get("/api/jobs/${UUID.randomUUID()}/events") {
+                accept = MediaType.TEXT_EVENT_STREAM
+            }.andExpect {
+                status { isServiceUnavailable() }
+                header { string("Retry-After", "5") }
+                content { string("") }
+                request { asyncNotStarted() }
+            }
+
+            // лимит персональный: другой пользователь в это же время стрим открывает
+            whenever(jobService.get(any(), eq("bystander"), eq(false)))
+                .thenReturn(jobResponse(UUID.randomUUID(), JobStatus.CANCELLED))
+            bystander = startStream(UUID.randomUUID(), username = "bystander")
+        } finally {
+            finish.countDown()
+            open.forEach {
+                awaitStreamEnd(it)
+                mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(it)).andExpect(status().isOk())
+            }
+            bystander?.let {
+                awaitStreamEnd(it)
+                mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(it)).andExpect(status().isOk())
+            }
+        }
+
+        // все 8 закрылись — onCompletion/выход поллера сняли слоты, следующий стрим снова допускается
+        val again = startStream(UUID.randomUUID())
+        awaitStreamEnd(again)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(again)).andExpect(status().isOk())
+        assertThat(again.response.contentAsString).contains("\"status\":\"CANCELLED\"")
+    }
+
+    @Test
+    @WithMockUser(username = "expired", roles = ["READER"])
+    fun `container timeout closes the streams and frees the per-user slots`() {
+        val open = openHeldStreams("expired")
+
+        // Контейнерный таймаут (sseTimeoutSeconds в проде): StandardServletAsyncWebRequest слушает
+        // AsyncContext — стреляем его onTimeout по каждому стриму, как это сделал бы Tomcat.
+        open.forEach { result ->
+            val asyncContext = result.request.asyncContext as MockAsyncContext
+            asyncContext.listeners.forEach { it.onTimeout(AsyncEvent(asyncContext)) }
+        }
+
+        // Все 8 слотов сняты синхронно (onTimeout → release): девятый тому же пользователю допускается
+        assertFreshStreamAdmitted("expired")
+    }
+
+    @Test
+    @WithMockUser(username = "flaky", roles = ["READER"])
+    fun `client disconnect closes the streams and frees the per-user slots`() {
+        val open = openHeldStreams("flaky")
+
+        // Дисконнект клиента: контейнер сообщит onError с IOException по каждому стриму
+        open.forEach { result ->
+            val asyncContext = result.request.asyncContext as MockAsyncContext
+            asyncContext.listeners.forEach {
+                it.onError(AsyncEvent(asyncContext, result.request, result.response, IOException("client gone")))
+            }
+        }
+
+        // Все 8 слотов сняты (onError → release): девятый тому же пользователю допускается
+        assertFreshStreamAdmitted("flaky")
+    }
+
+    /** 8 открытых RUNNING-стримов пользователя (лимит по умолчанию): каждый занял слот, поллеры тикают. */
+    private fun openHeldStreams(username: String, count: Int = 8): List<MvcResult> {
+        whenever(jobService.get(any(), eq(username), eq(false))).thenAnswer { invocation ->
+            jobResponse(invocation.getArgument(0), JobStatus.RUNNING)
+        }
+        return (1..count).map { startStream(UUID.randomUUID()) }
+    }
+
+    private fun startStream(id: UUID = jobId, username: String? = null): MvcResult {
+        val builder = MockMvcRequestBuilders.get("/api/jobs/$id/events").accept(MediaType.TEXT_EVENT_STREAM)
+        if (username != null) builder.with(SecurityMockMvcRequestPostProcessors.user(username).roles("READER"))
+        return mockMvc.perform(builder)
+            .andExpect(MockMvcResultMatchers.request().asyncStarted())
+            .andReturn()
+    }
+
+    /**
+     * Терминальная задача → снапшот + end сразу: доказывает, что стрим допущен (не 503) и закрылся.
+     * Более поздний точный stub перекрывает общий any()-stub открытых стримов.
+     */
+    private fun assertFreshStreamAdmitted(username: String) {
+        val freshId = UUID.randomUUID()
+        whenever(jobService.get(eq(freshId), eq(username), eq(false))).thenReturn(jobResponse(freshId, JobStatus.CANCELLED))
+        val again = startStream(freshId)
+        awaitStreamEnd(again)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(again)).andExpect(status().isOk())
+        assertThat(again.response.contentAsString).contains("\"status\":\"CANCELLED\"")
+    }
 
     /**
      * Latch-семантика: ждём появления `event:end` в теле стрима, затем фактического завершения

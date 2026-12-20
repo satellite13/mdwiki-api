@@ -18,6 +18,7 @@ import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import java.time.Instant
 import java.util.UUID
 
 /**
@@ -153,6 +154,14 @@ class JobService(
             PersistentInstant.now()
         )
     }
+
+    /**
+     * Retention: удаляет terminal-задачи (SUCCEEDED/FAILED/CANCELLED), завершившиеся раньше [cutoff];
+     * QUEUED/RUNNING не трогает. Возвращает число удалённых строк. Вызывает ежедневный
+     * [com.mdwiki.service.jobs.JobRetentionTask] с cutoff = now − retention-days.
+     */
+    @Transactional
+    fun purgeTerminalJobsOlderThan(cutoff: Instant): Int = claims.deleteTerminalFinishedBefore(cutoff)
 
     // ---- helpers ----
 
