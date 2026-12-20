@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.*
 import com.mdwiki.error.NotFoundException
 import com.mdwiki.error.ConflictException
@@ -29,7 +29,7 @@ import java.util.UUID
 class PageControllerTest {
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
     @MockitoBean private lateinit var pageService: PageService
     @MockitoBean private lateinit var graphService: GraphService
 
@@ -263,7 +263,7 @@ class PageControllerTest {
         mockMvc.get("/api/pages/test-page/graph").andExpect {
             status { isOk() }
             jsonPath("$.nodes[0].slug") { value("test-page") }
-            // Kotlin boolean `isCurrent` → в JSON ключ `current` (Jackson bean naming)
+            // HTTP-контракт графа: поле `current`.
             jsonPath("$.nodes[0].current") { value(true) }
         }
         verify(graphService).getGraph("test-page", 1)

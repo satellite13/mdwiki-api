@@ -1,6 +1,6 @@
 package com.mdwiki.security
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Test
 import org.springframework.mock.web.MockFilterChain
@@ -13,7 +13,7 @@ import java.util.UUID
 
 class ScopedJwtAuthorizationFilterTest {
 
-    private val filter = ScopedJwtAuthorizationFilter(ObjectMapper())
+    private val filter = ScopedJwtAuthorizationFilter(JsonMapper.builder().build())
 
     @Test
     fun `scoped token allows pages import`() {

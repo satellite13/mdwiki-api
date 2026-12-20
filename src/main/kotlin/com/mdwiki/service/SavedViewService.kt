@@ -1,7 +1,7 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.SavedViewResponse
 import com.mdwiki.dto.SavedViewWriteRequest
 import com.mdwiki.dto.ViewRunItem
@@ -36,7 +36,7 @@ class SavedViewService(
     private val definitions: PropertyDefinitionRepository,
     private val pages: PageRepository,
     private val entityManager: EntityManager,
-    private val mapper: ObjectMapper,
+    private val mapper: JsonMapper,
     private val favoriteViews: UserFavoriteViewRepository
 ) {
     @Transactional(readOnly = true)
@@ -258,7 +258,7 @@ class SavedViewService(
     } catch (_: Exception) { bad("Invalid value for ${d.key}") }
     private fun encodeCursor(id: UUID, value: Any?): String = Base64.getUrlEncoder().withoutPadding().encodeToString(
         mapper.createObjectNode().put("id", id.toString()).also { node ->
-            if (value == null) node.putNull("value") else node.set<JsonNode>("value", mapper.valueToTree(value))
+            if (value == null) node.putNull("value") else node.set("value", mapper.valueToTree(value))
         }.toString().toByteArray()
     )
     private fun decodeCursor(cursor: String): JsonNode = try {

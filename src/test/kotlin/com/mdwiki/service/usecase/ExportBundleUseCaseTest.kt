@@ -1,6 +1,7 @@
 package com.mdwiki.service.usecase
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.jsonMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.dto.BundleExportRequest
 import com.mdwiki.dto.BundleManifest
 import com.mdwiki.dto.CollectedBundle
@@ -29,7 +30,7 @@ class ExportBundleUseCaseTest {
 
     @TempDir lateinit var tempDir: Path
 
-    private val mapper = jacksonObjectMapper()
+    private val mapper = jsonMapper { addModule(kotlinModule()) }
 
     @Test
     fun `writes manifest pages and attachments into zip`() {

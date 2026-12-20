@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
@@ -44,7 +44,7 @@ class JobRunnerIntegrationTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
 
     /**

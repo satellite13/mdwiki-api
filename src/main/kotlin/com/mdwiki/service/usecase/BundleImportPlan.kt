@@ -1,7 +1,7 @@
 package com.mdwiki.service.usecase
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.BundleSlugRemap
 import java.nio.file.Files
 import java.nio.file.Path
@@ -43,7 +43,7 @@ data class BundleImportPlan(
     fun folderIdForPath(folderPath: List<String>): UUID? = folders.firstOrNull { it.path == folderPath }?.id
 
     /** План — сам объект JSON: `jobs.params.plan`. */
-    fun toJson(mapper: ObjectMapper): JsonNode = mapper.valueToTree(this)
+    fun toJson(mapper: JsonMapper): JsonNode = mapper.valueToTree(this)
 
     companion object {
         /** Ключ плана в `jobs.params` — резервированное поле поверх пользовательских `zipPath`/`targetFolderId`. */
@@ -64,7 +64,7 @@ data class BundleImportPlan(
         }
 
         /** План из `jobs.params`; `null` — поля нет (fresh start, план ещё не записан). */
-        fun fromParams(mapper: ObjectMapper, params: JsonNode): BundleImportPlan? {
+        fun fromParams(mapper: JsonMapper, params: JsonNode): BundleImportPlan? {
             val node = params.get(PLAN_KEY) ?: return null
             return try {
                 mapper.treeToValue(node, BundleImportPlan::class.java)

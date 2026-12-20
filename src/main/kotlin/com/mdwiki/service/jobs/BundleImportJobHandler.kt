@@ -1,8 +1,8 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.databind.node.ObjectNode
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.databind.node.ObjectNode
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.dto.BundleManifest
 import com.mdwiki.model.JobType
@@ -61,7 +61,7 @@ import java.util.UUID
 class BundleImportJobHandler(
     private val useCase: ImportBundleUseCase,
     private val bundleService: BundleService,
-    private val mapper: ObjectMapper,
+    private val mapper: JsonMapper,
     private val config: JobsRunnerConfig
 ) : JobHandler {
 
@@ -183,7 +183,7 @@ class BundleImportJobHandler(
     }
 
     private fun withPlan(params: JsonNode, plan: BundleImportPlan): ObjectNode =
-        params.deepCopy<ObjectNode>().set(BundleImportPlan.PLAN_KEY, plan.toJson(mapper))
+        params.asObject().deepCopy().set(BundleImportPlan.PLAN_KEY, plan.toJson(mapper))
 
     /**
      * Zip должен соответствовать плану: тот же sha-256 (тот же набор slug'ов, но другое содержимое — файл

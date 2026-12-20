@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.PropertyDefinitionWriteRequest
 import com.mdwiki.error.ConflictException
 import com.mdwiki.model.PropertyType
@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit
 class PropertyDefinitionConcurrencyIntegrationTest {
     @Autowired lateinit var users: UserRepository
     @Autowired lateinit var properties: PropertyService
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
 
     @Test
     fun `concurrent property definition updates with same version have one winner`() {

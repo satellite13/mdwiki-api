@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.UpdateUserRoleRequest
 import com.mdwiki.dto.UserResponse
 import com.mdwiki.model.UserRole
@@ -25,7 +25,7 @@ import java.util.UUID
 class UserControllerTest {
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
     @MockitoBean private lateinit var userService: UserService
 
     @Test

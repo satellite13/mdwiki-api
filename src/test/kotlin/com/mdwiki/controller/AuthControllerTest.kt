@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.AuthResponse
 import com.mdwiki.dto.LoginRequest
 import com.mdwiki.dto.RegisterRequest
@@ -25,7 +25,7 @@ class AuthControllerTest {
     private lateinit var mockMvc: MockMvc
 
     @Autowired
-    private lateinit var objectMapper: ObjectMapper
+    private lateinit var objectMapper: JsonMapper
 
     @MockitoBean
     private lateinit var authService: AuthService

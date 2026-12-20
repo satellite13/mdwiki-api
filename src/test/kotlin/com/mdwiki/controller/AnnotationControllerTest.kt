@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.AnnotationResponse
 import com.mdwiki.service.AnnotationService
 import org.junit.jupiter.api.Test
@@ -28,7 +28,7 @@ import java.util.UUID
 class AnnotationControllerTest {
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
     @MockitoBean private lateinit var annotationService: AnnotationService
 
     private val annotation = AnnotationResponse(

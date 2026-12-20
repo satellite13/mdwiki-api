@@ -1,7 +1,7 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.node.ObjectNode
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.node.ObjectNode
 import com.mdwiki.service.JobService
 import org.slf4j.LoggerFactory
 import java.util.UUID

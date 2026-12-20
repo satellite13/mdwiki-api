@@ -1,8 +1,8 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.dataformat.yaml.YAMLMapper
 import com.mdwiki.dto.*
 import com.mdwiki.error.ConflictException
 import com.mdwiki.error.NotFoundException
@@ -25,7 +25,7 @@ class PropertyService(
     private val pages: PageRepository,
     private val users: UserRepository,
     private val folderAccess: FolderAccessPolicy,
-    private val mapper: ObjectMapper
+    private val mapper: JsonMapper
 ) {
     private val yaml = YAMLMapper()
 
@@ -80,7 +80,7 @@ class PropertyService(
         }.toMap()
         // Skip page title — it already has its own editor field; avoid noisy unknown dump.
         val reservedUnknown = setOf("title")
-        val unknown = parsed.fields().asSequence()
+        val unknown = parsed.properties()
             .filter { it.key !in defKeys && it.key !in reservedUnknown }
             .associate { it.key to PropertyJsonValues.toWire(it.value) }
         return PagePropertiesResponse(defs.map(::response), known, unknown)
@@ -164,12 +164,12 @@ class PropertyService(
         if (!config.isObject) bad("Property config must be an object")
         if (type == PropertyType.SELECT || type == PropertyType.MULTI_SELECT) {
             val options = config.get("options") ?: bad("Select property requires options")
-            if (!options.isArray || options.any { !it.isTextual || it.asText().isBlank() } || options.map { it.asText() }.toSet().size != options.size()) bad("Select options must be unique non-empty strings")
+            if (!options.isArray || options.any { !it.isTextual || it.asText().isBlank() } || options.values().map { it.asText() }.toSet().size != options.size()) bad("Select options must be unique non-empty strings")
         }
         return config
     }
     private fun removedOptions(old: JsonNode, next: JsonNode): Set<String> =
-        old.path("options").map { it.asText() }.toSet() - next.path("options").map { it.asText() }.toSet()
+        old.path("options").values().map { it.asText() }.toSet() - next.path("options").values().map { it.asText() }.toSet()
     private fun validateValue(d: PropertyDefinition, value: JsonNode): JsonNode {
         val ok = when (d.type) {
             PropertyType.TEXT -> value.isTextual
@@ -178,8 +178,8 @@ class PropertyService(
             PropertyType.DATE -> value.isTextual && runCatching { LocalDate.parse(value.asText()) }.isSuccess
             PropertyType.DATETIME -> value.isTextual && runCatching { Instant.parse(value.asText()) }.isSuccess
             PropertyType.URL -> value.isTextual && runCatching { java.net.URI(value.asText()).toURL() }.isSuccess
-            PropertyType.SELECT -> value.isTextual && value.asText() in d.config.path("options").map { it.asText() }
-            PropertyType.MULTI_SELECT -> value.isArray && value.all { it.isTextual && it.asText() in d.config.path("options").map { o -> o.asText() } }
+            PropertyType.SELECT -> value.isTextual && value.asText() in d.config.path("options").values().map { it.asText() }
+            PropertyType.MULTI_SELECT -> value.isArray && value.all { it.isTextual && it.asText() in d.config.path("options").values().map { o -> o.asText() } }
             PropertyType.PAGE_REF -> value.isTextual && pages.findBySlugAndDeletedAtIsNull(value.asText()) != null
         }
         if (!ok) bad("Invalid ${d.type} value for ${d.key}")

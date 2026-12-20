@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.ApiErrorResponse
 import com.mdwiki.error.AppException
 import com.mdwiki.error.ConflictException
@@ -22,7 +22,7 @@ import jakarta.servlet.http.HttpServletResponse
 
 @RestControllerAdvice(basePackages = ["com.mdwiki.controller"])
 class GlobalExceptionHandler(
-    private val objectMapper: ObjectMapper
+    private val objectMapper: JsonMapper
 ) {
     private val log = LoggerFactory.getLogger(GlobalExceptionHandler::class.java)
     @ExceptionHandler(AppException::class)

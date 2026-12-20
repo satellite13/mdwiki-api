@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
@@ -53,7 +53,7 @@ class ReindexAllJobHandlerIntegrationTest {
     @Autowired lateinit var pages: PageRepository
     @Autowired lateinit var ragService: com.mdwiki.rag.RagService
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
     @MockitoBean lateinit var embeddingProvider: EmbeddingProvider
 
@@ -274,7 +274,7 @@ class ReindexAllJobHandlerIntegrationTest {
         // записаны первые 50 страниц в порядке обработки (id), остальные — за cap'ом
         val processedSlugs =
             jdbc.queryForList("select slug from pages where deleted_at is null order by id", String::class.java)
-        assertThat(done.perItemErrors.map { it.path("item").asText() }).isEqualTo(processedSlugs.take(50))
+        assertThat(done.perItemErrors.values().map { it.path("item").asText() }).isEqualTo(processedSlugs.take(50))
         // ни одна страница не проиндексирована
         assertThat(jdbc.queryForObject("select count(*) from page_chunks", Long::class.java)).isEqualTo(0)
     }

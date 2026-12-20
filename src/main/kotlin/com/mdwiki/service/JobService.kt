@@ -1,7 +1,7 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.JobPerItemError
 import com.mdwiki.dto.JobProgress
 import com.mdwiki.dto.JobResponse
@@ -37,7 +37,7 @@ import java.util.UUID
 class JobService(
     private val jobs: JobRepository,
     private val claims: JobClaimRepository,
-    private val mapper: ObjectMapper,
+    private val mapper: JsonMapper,
     private val config: JobsRunnerConfig
 ) {
 
@@ -219,10 +219,9 @@ class JobService(
         startedAt = job.startedAt,
         finishedAt = job.finishedAt,
         error = job.error,
-        // Jackson 3 (HTTP) рендерит jackson-2 JsonNode как bean — отдаём plain JSON (см. JobResponse.result).
         result = PropertyJsonValues.toWire(job.result),
         perItemErrors = if (detailed) {
-            job.perItemErrors.map { JobPerItemError(it.path("item").asText(), it.path("message").asText()) }
+            job.perItemErrors.values().map { JobPerItemError(it.path("item").asText(), it.path("message").asText()) }
         } else {
             null
         }

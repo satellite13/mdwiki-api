@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.model.Page
 import com.mdwiki.model.PagePropertyValue
 import com.mdwiki.model.PagePropertyValueId
@@ -26,7 +26,7 @@ import java.util.UUID
 @SpringBootTest
 @Transactional
 class SavedViewCursorIntegrationTest {
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var users: UserRepository
     @Autowired lateinit var pages: PageRepository
     @Autowired lateinit var definitions: PropertyDefinitionRepository

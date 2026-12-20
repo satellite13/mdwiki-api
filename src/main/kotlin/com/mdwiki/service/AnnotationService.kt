@@ -1,8 +1,7 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.dataformat.yaml.YAMLFactory
-import com.fasterxml.jackson.module.kotlin.KotlinModule
+import tools.jackson.dataformat.yaml.YAMLMapper
+import tools.jackson.module.kotlin.KotlinModule
 import com.mdwiki.config.WikiProperties
 import com.mdwiki.dto.AnnotationResponse
 import com.mdwiki.dto.CreateAnnotationRequest
@@ -26,7 +25,7 @@ class AnnotationService(
     private val wikiProperties: WikiProperties,
     private val folderAccessPolicy: FolderAccessPolicy
 ) {
-    private val yamlMapper = ObjectMapper(YAMLFactory()).registerModule(KotlinModule.Builder().build())
+    private val yamlMapper = YAMLMapper.builder().addModule(KotlinModule.Builder().build()).build()
 
     private val annotationsDir: Path
         get() = Path.of(wikiProperties.contentDir).toAbsolutePath().normalize().resolve(".mdwiki/annotations")

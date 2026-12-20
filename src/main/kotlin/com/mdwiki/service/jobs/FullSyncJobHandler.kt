@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.model.JobType
 import com.mdwiki.service.SyncService
 import com.mdwiki.service.usecase.WikiSyncEngine
@@ -44,7 +44,7 @@ import org.springframework.stereotype.Component
 class FullSyncJobHandler(
     private val syncService: SyncService,
     private val wikiSyncEngine: WikiSyncEngine,
-    private val mapper: ObjectMapper
+    private val mapper: JsonMapper
 ) : JobHandler {
 
     override val type: JobType = JobType.FULL_SYNC

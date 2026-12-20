@@ -10,7 +10,7 @@ data class PropertyDefinitionWriteRequest(
     val key: String,
     val displayName: String,
     val type: PropertyType,
-    /** Plain JSON object; Jackson 3 cannot bind request bodies into jackson-2 JsonNode. */
+    /** Plain JSON object for the HTTP body. */
     val config: Map<String, Any?>? = null,
     val required: Boolean = false,
     val expectedVersion: Long? = null
@@ -33,7 +33,7 @@ data class SavedViewWriteRequest(
     val name: String,
     val type: SavedViewType,
     val filterMode: SavedViewFilterMode = SavedViewFilterMode.ALL,
-    /** Plain JSON; Jackson 3 cannot bind request bodies into jackson-2 JsonNode. */
+    /** Plain JSON for the HTTP body. */
     val filters: List<Map<String, Any?>> = emptyList(),
     val sort: List<Map<String, Any?>> = emptyList(),
     val grouping: Map<String, Any?>? = null,

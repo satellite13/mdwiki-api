@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.LoginRequest
 import com.mdwiki.dto.RegisterRequest
 import org.junit.jupiter.api.Test
@@ -40,7 +40,7 @@ class AuthIntegrationTest {
     }
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
 
     @Test
     fun `full auth flow - register then login`() {

@@ -6,7 +6,8 @@ import com.mdwiki.dto.UpdatePageRequest
 import com.mdwiki.error.ConflictException
 import com.mdwiki.error.AppException
 import com.mdwiki.error.NotFoundException
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.jsonMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.model.Page
 import com.mdwiki.model.PageSection
 import com.mdwiki.model.User
@@ -42,7 +43,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 
 @ExtendWith(MockitoExtension::class)
 class PageServiceTest {
-    private val objectMapper = jacksonObjectMapper()
+    private val objectMapper = jsonMapper { addModule(kotlinModule()) }
 
     @Mock private lateinit var pageRepository: PageRepository
     @Mock private lateinit var linkRepository: LinkRepository

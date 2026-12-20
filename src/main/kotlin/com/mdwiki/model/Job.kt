@@ -1,7 +1,7 @@
 package com.mdwiki.model
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.node.JsonNodeFactory
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.node.JsonNodeFactory
 import com.mdwiki.util.PersistentInstant
 import jakarta.persistence.Column
 import jakarta.persistence.Entity

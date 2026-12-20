@@ -1,6 +1,6 @@
 package com.mdwiki.model
 
-import com.fasterxml.jackson.databind.JsonNode
+import tools.jackson.databind.JsonNode
 import com.mdwiki.util.PageSlugNormalizer
 import com.mdwiki.util.PersistentInstant
 import jakarta.persistence.*

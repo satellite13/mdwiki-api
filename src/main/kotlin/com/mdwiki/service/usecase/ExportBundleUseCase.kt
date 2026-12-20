@@ -1,6 +1,6 @@
 package com.mdwiki.service.usecase
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.BundleExportRequest
 import com.mdwiki.dto.BundleManifest
 import com.mdwiki.dto.BundleManifestAttachment
@@ -15,7 +15,7 @@ import java.util.zip.ZipOutputStream
 @Component
 class ExportBundleUseCase(
     private val collectBundleSelectionUseCase: CollectBundleSelectionUseCase,
-    private val objectMapper: ObjectMapper
+    private val objectMapper: JsonMapper
 ) {
     fun execute(request: BundleExportRequest, output: OutputStream) {
         val collected = collectBundleSelectionUseCase.execute(request)

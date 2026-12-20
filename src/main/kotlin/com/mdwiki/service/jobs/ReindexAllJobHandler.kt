@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.model.JobType
 import com.mdwiki.model.Page
 import com.mdwiki.rag.RagService
@@ -38,7 +38,7 @@ import java.util.UUID
 class ReindexAllJobHandler(
     private val ragService: RagService,
     private val pageRepository: PageRepository,
-    private val mapper: ObjectMapper
+    private val mapper: JsonMapper
 ) : JobHandler {
 
     override val type: JobType = JobType.REINDEX_ALL

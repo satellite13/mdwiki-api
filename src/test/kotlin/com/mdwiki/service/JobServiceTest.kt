@@ -1,6 +1,6 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.error.ConflictException
 import com.mdwiki.error.NotFoundException
 import com.mdwiki.dto.JobPerItemError
@@ -16,7 +16,6 @@ import org.junit.jupiter.api.Test
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.jdbc.core.JdbcTemplate
-import tools.jackson.databind.json.JsonMapper
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
@@ -35,8 +34,8 @@ class JobServiceTest {
     @Autowired lateinit var jobs: JobRepository
     @Autowired lateinit var claims: JobClaimRepository
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
-    /** Jackson 3 mapper — тот, что Spring MVC использует для HTTP-тел. */
+    @Autowired lateinit var mapper: JsonMapper
+    /** Тот же JsonMapper, которым Spring MVC сериализует HTTP-тела. */
     @Autowired lateinit var wire: JsonMapper
 
     @BeforeEach
@@ -439,7 +438,7 @@ class JobServiceTest {
         result.putObject("nested").put("ok", true)
         assertThat(service.finish(job.id!!, attempt, JobStatus.SUCCEEDED, result = result)).isTrue()
 
-        // Jackson 3 сериализовал бы jackson-2 JsonNode как bean ({"array":false,…,"nodeType":"OBJECT"})
+        // result уходит наружу как обычный JSON-объект, а не как bean JsonNode.
         val tree = wire.readTree(wire.writeValueAsString(service.get(job.id!!, "alice", isAdmin = false)))
         val rendered = tree.get("result")
         assertThat(rendered.isObject()).isTrue()

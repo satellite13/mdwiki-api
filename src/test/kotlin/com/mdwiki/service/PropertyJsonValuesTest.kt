@@ -1,13 +1,13 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.ObjectMapper
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper
+import tools.jackson.databind.json.JsonMapper
+import tools.jackson.dataformat.yaml.YAMLMapper
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Test
 
 class PropertyJsonValuesTest {
-    private val json = ObjectMapper()
+    private val json = JsonMapper.builder().build()
     private val yaml = YAMLMapper()
 
     @Test

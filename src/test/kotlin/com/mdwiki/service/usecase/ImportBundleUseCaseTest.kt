@@ -1,6 +1,7 @@
 package com.mdwiki.service.usecase
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.jsonMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.config.WikiProperties
 import com.mdwiki.dto.AttachmentResponse
 import com.mdwiki.dto.BundleManifest
@@ -48,7 +49,7 @@ class ImportBundleUseCaseTest {
     @Mock private lateinit var createPageUseCase: CreatePageUseCase
     @Mock private lateinit var attachmentService: AttachmentService
 
-    private val mapper = jacksonObjectMapper()
+    private val mapper = jsonMapper { addModule(kotlinModule()) }
     private val wikilinks = WikilinkService()
 
     private lateinit var useCase: ImportBundleUseCase

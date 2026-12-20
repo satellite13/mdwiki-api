@@ -1,7 +1,7 @@
 package com.mdwiki.mapper
 
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper
-import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import tools.jackson.dataformat.yaml.YAMLMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.dto.FolderPathItem
 import com.mdwiki.dto.PageListItem
 import com.mdwiki.dto.PageResponse
@@ -11,7 +11,7 @@ import com.mdwiki.model.Page
 import com.mdwiki.util.MarkdownFrontmatter
 
 private const val SEARCH_SNIPPET_LIMIT = 200
-private val frontmatterYamlMapper = YAMLMapper().apply { registerKotlinModule() }
+private val frontmatterYamlMapper = YAMLMapper.builder().addModule(kotlinModule()).build()
 
 private fun Folder?.buildPath(): List<FolderPathItem> {
     if (this == null) return emptyList()
@@ -84,14 +84,14 @@ private fun Page.pageIsLocked(): Boolean {
     return false
 }
 
-private fun lockedFlagFromMeta(meta: com.fasterxml.jackson.databind.JsonNode?): Boolean? {
+private fun lockedFlagFromMeta(meta: tools.jackson.databind.JsonNode?): Boolean? {
     if (meta == null) return null
     val lockedNode = meta.get("locked") ?: return null
     if (!lockedNode.isBoolean) return null
     return lockedNode.booleanValue()
 }
 
-private fun parseFrontmatterJson(contentMd: String?): com.fasterxml.jackson.databind.JsonNode? {
+private fun parseFrontmatterJson(contentMd: String?): tools.jackson.databind.JsonNode? {
     if (contentMd.isNullOrBlank()) return null
     val yaml = MarkdownFrontmatter.extractYamlInner(contentMd) ?: return null
     if (yaml.isBlank()) return null

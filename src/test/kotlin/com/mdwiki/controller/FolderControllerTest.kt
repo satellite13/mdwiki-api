@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.*
 import com.mdwiki.service.FolderService
 import org.junit.jupiter.api.Test
@@ -23,7 +23,7 @@ import java.util.UUID
 class FolderControllerTest {
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
     @MockitoBean private lateinit var folderService: FolderService
 
     private val sampleFolder = FolderResponse(

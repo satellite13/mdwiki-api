@@ -1,6 +1,7 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import tools.jackson.module.kotlin.jsonMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.dto.CreateFolderRequest
 import com.mdwiki.dto.FolderDeletePageAction
 import com.mdwiki.dto.MoveFolderRequest
@@ -31,7 +32,7 @@ import java.util.UUID
 @ExtendWith(MockitoExtension::class)
 @MockitoSettings(strictness = Strictness.LENIENT)
 class FolderServiceTest {
-    private val objectMapper = jacksonObjectMapper()
+    private val objectMapper = jsonMapper { addModule(kotlinModule()) }
 
     @Mock private lateinit var folderRepository: FolderRepository
     @Mock private lateinit var pageRepository: PageRepository

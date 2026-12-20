@@ -1,6 +1,6 @@
 package com.mdwiki.service.usecase
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.WikiProperties
 import com.mdwiki.dto.BundleImportResponse
 import com.mdwiki.dto.BundleManifest
@@ -37,7 +37,7 @@ import java.util.zip.ZipInputStream
  */
 @Component
 class ImportBundleUseCase(
-    private val objectMapper: ObjectMapper,
+    private val objectMapper: JsonMapper,
     private val folderService: FolderService,
     private val folderRepository: FolderRepository,
     private val pageRepository: PageRepository,

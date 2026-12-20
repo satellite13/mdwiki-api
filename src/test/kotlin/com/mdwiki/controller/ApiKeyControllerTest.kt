@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.ApiKeyCreatedResponse
 import com.mdwiki.dto.ApiKeyResponse
 import com.mdwiki.dto.CreateApiKeyRequest
@@ -26,7 +26,7 @@ import java.util.UUID
 @AutoConfigureMockMvc
 class ApiKeyControllerTest {
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
     @MockitoBean private lateinit var apiKeyService: ApiKeyService
 
     @Test

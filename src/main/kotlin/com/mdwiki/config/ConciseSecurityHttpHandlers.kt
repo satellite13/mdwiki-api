@@ -1,6 +1,6 @@
 package com.mdwiki.config
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
 import org.slf4j.LoggerFactory
@@ -47,7 +47,7 @@ class ConciseAccessDeniedHandler : AccessDeniedHandler {
  */
 @Component
 class ConciseAuthenticationEntryPoint(
-    private val objectMapper: ObjectMapper
+    private val objectMapper: JsonMapper
 ) : AuthenticationEntryPoint {
     private val log = LoggerFactory.getLogger(javaClass)
 

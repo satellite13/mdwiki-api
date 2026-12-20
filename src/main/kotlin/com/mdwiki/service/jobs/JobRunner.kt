@@ -1,7 +1,7 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.JsonNode
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobStatus
 import com.mdwiki.repository.JobClaimRepository
@@ -46,7 +46,7 @@ class JobRunner(
     private val service: JobService,
     handlerBeans: List<JobHandler>,
     private val config: JobsRunnerConfig,
-    private val mapper: ObjectMapper,
+    private val mapper: JsonMapper,
     transactionManager: PlatformTransactionManager
 ) {
     private val log = LoggerFactory.getLogger(JobRunner::class.java)

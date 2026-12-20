@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.SavedViewWriteRequest
 import com.mdwiki.dto.ViewRunItem
 import com.mdwiki.model.Folder
@@ -30,7 +30,7 @@ import java.util.UUID
 @SpringBootTest
 @Transactional
 class SavedViewFilterModeIntegrationTest {
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var users: UserRepository
     @Autowired lateinit var folders: FolderRepository
     @Autowired lateinit var pages: PageRepository

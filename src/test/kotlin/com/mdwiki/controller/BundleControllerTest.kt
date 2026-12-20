@@ -1,6 +1,6 @@
 package com.mdwiki.controller
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.dto.BundleExportRequest
 import com.mdwiki.dto.BundleImportResponse
 import com.mdwiki.dto.BundlePreviewResponse
@@ -51,7 +51,7 @@ class BundleControllerTest {
 
 
     @Autowired private lateinit var mockMvc: MockMvc
-    @Autowired private lateinit var objectMapper: ObjectMapper
+    @Autowired private lateinit var objectMapper: JsonMapper
 
     @MockitoBean private lateinit var bundleService: BundleService
 

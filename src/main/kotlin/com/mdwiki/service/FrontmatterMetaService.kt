@@ -1,8 +1,8 @@
 package com.mdwiki.service
 
-import com.fasterxml.jackson.databind.JsonNode
-import com.fasterxml.jackson.dataformat.yaml.YAMLMapper
-import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import tools.jackson.databind.JsonNode
+import tools.jackson.dataformat.yaml.YAMLMapper
+import tools.jackson.module.kotlin.kotlinModule
 import com.mdwiki.model.Page
 import com.mdwiki.util.MarkdownFrontmatter
 import org.springframework.stereotype.Service
@@ -10,7 +10,7 @@ import org.springframework.stereotype.Service
 @Service
 class FrontmatterMetaService {
 
-    private val yamlMapper = YAMLMapper().apply { registerKotlinModule() }
+    private val yamlMapper = YAMLMapper.builder().addModule(kotlinModule()).build()
 
     /**
      * Парсит YAML из frontmatter документа в [JsonNode] и записывает в сущность.

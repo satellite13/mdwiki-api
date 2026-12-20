@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
@@ -23,7 +23,7 @@ import java.util.UUID
 class JobsSchemaIntegrationTest {
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var jobs: JobRepository
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
 
     @Test
     fun `015-jobs and 016-jobs-idx changeSets are applied with table and indexes`() {

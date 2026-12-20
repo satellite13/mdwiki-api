@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.dto.BundleManifest
 import com.mdwiki.dto.BundleManifestAttachment
@@ -100,7 +100,7 @@ class BundleImportJobHandlerIntegrationTest {
     @Autowired lateinit var attachments: AttachmentRepository
     @Autowired lateinit var users: UserRepository
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
     @MockitoBean lateinit var embeddingProvider: EmbeddingProvider
     @MockitoBean lateinit var fileWatcherService: FileWatcherService

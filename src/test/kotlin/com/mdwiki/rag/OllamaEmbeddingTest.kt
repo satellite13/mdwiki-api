@@ -1,6 +1,6 @@
 package com.mdwiki.rag
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import org.junit.jupiter.api.AfterEach
@@ -13,7 +13,7 @@ class OllamaEmbeddingTest {
 
     private lateinit var mockServer: MockWebServer
     private lateinit var embedding: OllamaEmbedding
-    private val objectMapper = ObjectMapper()
+    private val objectMapper = JsonMapper.builder().build()
 
     @BeforeEach
     fun setUp() {

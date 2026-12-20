@@ -1,6 +1,6 @@
 package com.mdwiki.security
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import jakarta.servlet.FilterChain
 import jakarta.servlet.http.HttpServletRequest
 import jakarta.servlet.http.HttpServletResponse
@@ -15,7 +15,7 @@ import org.springframework.web.filter.OncePerRequestFilter
  */
 @Component
 class ScopedJwtAuthorizationFilter(
-    private val objectMapper: ObjectMapper
+    private val objectMapper: JsonMapper
 ) : OncePerRequestFilter() {
 
     override fun doFilterInternal(

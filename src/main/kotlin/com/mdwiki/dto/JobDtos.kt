@@ -33,9 +33,7 @@ data class JobResponse(
     val finishedAt: Instant?,
     val error: String?,
     /**
-     * Plain JSON value (`PropertyJsonValues.toWire`), never a raw Jackson node bean: Spring Boot 4
-     * renders HTTP bodies with Jackson 3, which serialises a jackson-2 [com.fasterxml.jackson.databind.JsonNode]
-     * as a bean (`{"array":false,…,"nodeType":"OBJECT"}`) instead of its content.
+     * Plain JSON value (`PropertyJsonValues.toWire`), not a raw JsonNode: HTTP отдаёт обычный JSON-объект.
      */
     val result: Any? = null,
     /** Заполняется только в GET по id; в списках null (ключ опускается), чтобы не тянуть до cap записей на каждую задачу. */

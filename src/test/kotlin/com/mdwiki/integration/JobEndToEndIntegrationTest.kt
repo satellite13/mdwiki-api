@@ -1,6 +1,6 @@
 package com.mdwiki.integration
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobType
 import com.mdwiki.repository.JobClaimRepository
@@ -51,7 +51,7 @@ class JobEndToEndIntegrationTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var claims: JobClaimRepository
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
 
     /**

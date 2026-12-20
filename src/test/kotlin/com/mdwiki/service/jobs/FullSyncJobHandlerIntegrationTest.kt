@@ -1,6 +1,6 @@
 package com.mdwiki.service.jobs
 
-import com.fasterxml.jackson.databind.ObjectMapper
+import tools.jackson.databind.json.JsonMapper
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
@@ -87,7 +87,7 @@ class FullSyncJobHandlerIntegrationTest {
     @Autowired lateinit var folders: FolderRepository
     @Autowired lateinit var syncService: SyncService
     @Autowired lateinit var jdbc: JdbcTemplate
-    @Autowired lateinit var mapper: ObjectMapper
+    @Autowired lateinit var mapper: JsonMapper
     @Autowired lateinit var transactionManager: PlatformTransactionManager
     @MockitoBean lateinit var embeddingProvider: EmbeddingProvider
     @MockitoBean lateinit var fileWatcherService: FileWatcherService
