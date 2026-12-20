@@ -27,3 +27,5 @@ databaseChangeLog:
       file: db/changelog/013-favorite-searches-views.yaml
   - include:
       file: db/changelog/014-saved-view-filter-mode.yaml
+  - include:
+      file: db/changelog/015-jobs.yaml

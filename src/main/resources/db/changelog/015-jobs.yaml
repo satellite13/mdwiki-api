@@ -1,0 +1,34 @@
+databaseChangeLog:
+  - changeSet:
+      id: 015-jobs
+      author: mdwiki
+      changes:
+        - sql:
+            sql: |
+              CREATE TABLE jobs (
+                id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+                type varchar(64) NOT NULL,
+                status varchar(32) NOT NULL DEFAULT 'QUEUED',
+                owner_username varchar(255) NOT NULL,
+                params jsonb NOT NULL DEFAULT '{}'::jsonb,
+                progress_total integer NOT NULL DEFAULT 0,
+                progress_done integer NOT NULL DEFAULT 0,
+                progress_failed integer NOT NULL DEFAULT 0,
+                current_item varchar(512),
+                last_cursor text,
+                result jsonb,
+                per_item_errors jsonb NOT NULL DEFAULT '[]'::jsonb,
+                error text,
+                attempt integer NOT NULL DEFAULT 0,
+                cancel_requested boolean NOT NULL DEFAULT false,
+                lease_until timestamptz,
+                created_at timestamptz NOT NULL DEFAULT now(),
+                started_at timestamptz,
+                finished_at timestamptz
+              );
+              CREATE INDEX idx_jobs_claim ON jobs (status, lease_until);
+              CREATE INDEX idx_jobs_type_status ON jobs (type, status);
+              CREATE INDEX idx_jobs_owner_created ON jobs (owner_username, created_at DESC);
+      rollback:
+        - sql:
+            sql: DROP TABLE IF EXISTS jobs;
