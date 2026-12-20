@@ -3,15 +3,22 @@ package com.mdwiki.controller
 import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.dto.JobResponse
 import com.mdwiki.error.NotFoundException
+import com.mdwiki.repository.UserRepository
+import com.mdwiki.security.JwtAuthDetails
+import com.mdwiki.security.JwtScopes
 import com.mdwiki.service.JobService
+import com.mdwiki.service.JwtService
 import org.slf4j.LoggerFactory
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
 import org.springframework.http.MediaType
 import org.springframework.http.ResponseEntity
+import org.springframework.security.authentication.UsernamePasswordAuthenticationToken
 import org.springframework.security.core.Authentication
+import org.springframework.security.core.authority.SimpleGrantedAuthority
 import org.springframework.web.bind.annotation.GetMapping
 import org.springframework.web.bind.annotation.PathVariable
+import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter
 import tools.jackson.databind.json.JsonMapper
@@ -28,6 +35,19 @@ import java.util.concurrent.atomic.AtomicInteger
  * [JobService.get], что и GET /api/jobs/{id} (owner или ADMIN, чужая задача неотличима от
  * несуществующей — 404), а каждое событие несёт полный снапшот — не нужны payload-less
  * уведомления, in-memory fan-out и статусные записи в `jobs` (только чтение, фенсинг не нужен).
+ *
+ * Аутентификация (Этап 7) — два пути, как у tree-SSE ([EventsController.subscribeTree]):
+ * - `Authorization: Bearer` — основной: [com.mdwiki.security.JwtAuthenticationFilter] уже выставил
+ *   Authentication, `?token=` при наличии заголовка игнорируется;
+ * - `?token=` query-param — fallback для native EventSource (не умеет заголовки): путь в
+ *   SecurityConfig `permitAll`, токен валидируется тем же [JwtService.validateToken], пустой или
+ *   невалидный → 401 пустым телом. Токен в URL попадает в access-логи и историю браузера, поэтому
+ *   новым клиентам, умеющим ставить заголовки, следует использовать Bearer.
+ *   Отличие от tree-SSE: тот стрим глобальный и личность не нужна, а здесь RBAC по владельцу —
+ *   поэтому query-токен ещё резолвится в Authentication теми же шагами, что
+ *   [com.mdwiki.security.JwtAuthenticationFilter] (пользователь из БД, роль → `ROLE_*`), а
+ *   scope-токен проверяется через [JwtScopes.allows], как [com.mdwiki.security.ScopedJwtAuthorizationFilter]
+ *   для заголовка (иначе 403): `?token=` даёт ровно те же права, что Bearer, и не больше.
  *
  * Реализация — тик-поллинг на daemon-потоке подписки:
  * - первый снапшот отправляется сразу при подписке (до возврата emitter'а, MVC буферизует
@@ -59,7 +79,10 @@ class JobEventsController(
     private val jobService: JobService,
     /** Jackson 3 mapper — тот же, что Spring MVC использует для HTTP-тел. */
     private val wire: JsonMapper,
-    private val config: JobsRunnerConfig
+    private val config: JobsRunnerConfig,
+    /** Только для `?token=` (EventSource-fallback, Этап 7): Bearer-путь аутентифицируется фильтром. */
+    private val jwtService: JwtService,
+    private val userRepository: UserRepository
 ) {
 
     private val log = LoggerFactory.getLogger(JobEventsController::class.java)
@@ -70,10 +93,24 @@ class JobEventsController(
     /** Открытые стримы суммарно по всем пользователям; лимит — [JobsRunnerConfig.sseMaxStreamsTotal]. */
     private val activeStreamsTotal = AtomicInteger(0)
 
-    @GetMapping("/api/jobs/{id}/events", produces = [MediaType.TEXT_EVENT_STREAM_VALUE])
-    fun events(@PathVariable id: UUID, auth: Authentication): ResponseEntity<SseEmitter> {
-        val requester = auth.name
-        val isAdmin = isAdmin(auth)
+    @GetMapping(EVENTS_PATH, produces = [MediaType.TEXT_EVENT_STREAM_VALUE])
+    fun events(
+        @PathVariable id: UUID,
+        @RequestParam token: String?,
+        auth: Authentication?
+    ): ResponseEntity<SseEmitter> {
+        // Bearer-заголовок (уже в SecurityContext) — основной путь; `?token=` — только без него.
+        val authentication = auth ?: queryTokenAuth(token) ?: return unauthorized()
+        // Scope-токен из query-param не проходит ScopedJwtAuthorizationFilter (тот смотрит только
+        // SecurityContext) — та же проверка здесь, чтобы ?token= не расширял права Bearer-пути.
+        val scope = (authentication.details as? JwtAuthDetails)?.scope
+        if (!scope.isNullOrBlank() &&
+            !JwtScopes.allows(scope, "GET", EVENTS_PATH.replace("{id}", id.toString()))
+        ) {
+            return forbidden()
+        }
+        val requester = authentication.name
+        val isAdmin = isAdmin(authentication)
 
         // RBAC идентично GET /api/jobs/{id}: только чтение через JobService.get.
         val first = try {
@@ -271,7 +308,35 @@ class JobEventsController(
     private fun isAdmin(auth: Authentication): Boolean =
         auth.authorities.any { it.authority == "ROLE_ADMIN" }
 
+    /**
+     * `?token=` → Authentication, или `null` (→ 401), если токена нет, он пуст/невалиден или
+     * пользователь не существует. Шаги — как в [com.mdwiki.security.JwtAuthenticationFilter]
+     * (валидация → parse → пользователь из БД → роль → `ROLE_*`), плюс [JwtAuthDetails.scope]
+     * в details — как у заголовочного пути.
+     */
+    private fun queryTokenAuth(token: String?): Authentication? {
+        val rawToken = token?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        if (!jwtService.validateToken(rawToken)) return null
+        val parsed = jwtService.parseToken(rawToken)
+        val user = userRepository.findByUsername(parsed.username) ?: return null
+        val authorities = listOf(SimpleGrantedAuthority("ROLE_${user.role.name}"))
+        return UsernamePasswordAuthenticationToken(parsed.username, null, authorities).apply {
+            details = JwtAuthDetails(scope = parsed.scope)
+        }
+    }
+
+    /** 401 без тела (как 404 и 503 выше; JSON-ошибка несогласуема с `Accept: text/event-stream`). */
+    private fun unauthorized(): ResponseEntity<SseEmitter> =
+        ResponseEntity.status(HttpStatus.UNAUTHORIZED).build()
+
+    /** 403 без тела для scope-токена, которому [JwtScopes] не разрешает этот маршрут. */
+    private fun forbidden(): ResponseEntity<SseEmitter> =
+        ResponseEntity.status(HttpStatus.FORBIDDEN).build()
+
     companion object {
+        /** Маршрут стрима; `{id}` — тот же placeholder, что и в шаблонах [JwtScopes.Route]. */
+        private const val EVENTS_PATH = "/api/jobs/{id}/events"
+
         /** Тик-поллинг ~500мс-1s: живость прогресса против нагрузки на БД. */
         private const val TICK_MS = 500L
         private const val EVENT_SNAPSHOT = "snapshot"

@@ -5,7 +5,9 @@ import com.mdwiki.dto.JobProgress
 import com.mdwiki.dto.JobResponse
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.repository.UserRepository
 import com.mdwiki.service.JobService
+import com.mdwiki.service.JwtService
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
@@ -15,6 +17,7 @@ import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import org.springframework.http.HttpStatus
 import org.springframework.security.authentication.TestingAuthenticationToken
+import org.springframework.security.core.Authentication
 import org.springframework.security.core.context.SecurityContextHolder
 import tools.jackson.databind.json.JsonMapper
 import java.time.Instant
@@ -25,11 +28,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Конфигурация SSE-стрима без MVC: таймаут emitter'а — из [JobsRunnerConfig.sseTimeoutSeconds]
  * (конечный таймаут вместо «вечного» 0), в мс. Терминальная задача на подписке — без поллера.
  * Лимиты — на маленьком конфиге, где персональный и глобальный счётчики расходятся.
+ * Query-token fallback (`?token=`, Этап 7) здесь не тестируется — все вызовы с готовым Authentication.
  */
 class JobEventsControllerConfigTest {
 
     private val jobService: JobService = mock()
     private val wire: JsonMapper = JsonMapper.builder().build()
+    /** Только `?token=`-путь, которого в этих тестах нет (Authentication передан явно). */
+    private val jwtService: JwtService = mock()
+    private val userRepository: UserRepository = mock()
     private val jobId = UUID.randomUUID()
     private val auth = TestingAuthenticationToken("user", "n/a", "ROLE_READER")
 
@@ -43,10 +50,13 @@ class JobEventsControllerConfigTest {
         SecurityContextHolder.clearContext()
     }
 
+    /** Bearer-путь без query-токена: `events(id, token = null, auth)`. */
+    private fun JobEventsController.events(id: UUID, auth: Authentication) = events(id, null, auth)
+
     @Test
     fun `emitter timeout defaults to 1800 seconds`() {
         whenever(jobService.get(jobId, "user", false)).thenReturn(jobResponse(JobStatus.SUCCEEDED))
-        val controller = JobEventsController(jobService, wire, JobsRunnerConfig())
+        val controller = JobEventsController(jobService, wire, JobsRunnerConfig(), jwtService, userRepository)
 
         val emitter = controller.events(jobId, auth).body!!
 
@@ -56,7 +66,9 @@ class JobEventsControllerConfigTest {
     @Test
     fun `emitter timeout follows sseTimeoutSeconds`() {
         whenever(jobService.get(jobId, "user", false)).thenReturn(jobResponse(JobStatus.CANCELLED))
-        val controller = JobEventsController(jobService, wire, JobsRunnerConfig(sseTimeoutSeconds = 42))
+        val controller = JobEventsController(
+            jobService, wire, JobsRunnerConfig(sseTimeoutSeconds = 42), jwtService, userRepository
+        )
 
         val emitter = controller.events(jobId, auth).body!!
 
@@ -68,7 +80,8 @@ class JobEventsControllerConfigTest {
         // JacksonException в Jackson 3 — RuntimeException: не ловится как IOException и выходит из events()
         // уже после acquireStream. Слот, не снятый при таком исключении, занимался навсегда: лимиты 1/1.
         val controller = JobEventsController(
-            jobService, FlakyWire(failures = 1), JobsRunnerConfig(sseMaxStreamsPerUser = 1, sseMaxStreamsTotal = 1)
+            jobService, FlakyWire(failures = 1), JobsRunnerConfig(sseMaxStreamsPerUser = 1, sseMaxStreamsTotal = 1),
+            jwtService, userRepository
         )
         whenever(jobService.get(jobId, "user", false)).thenReturn(jobResponse(JobStatus.CANCELLED))
 
@@ -84,7 +97,10 @@ class JobEventsControllerConfigTest {
         // Персональный 2, глобальный 3: A занимает 2, B — 1 → 3; C отклоняется по глобальному. Отказ обязан
         // вернуть и персональный инкремент C — иначе после пары отказов C упирался бы в персональный лимит
         // раньше, чем глобальный освободится.
-        val controller = JobEventsController(jobService, wire, JobsRunnerConfig(sseMaxStreamsPerUser = 2, sseMaxStreamsTotal = 3))
+        val controller = JobEventsController(
+            jobService, wire, JobsRunnerConfig(sseMaxStreamsPerUser = 2, sseMaxStreamsTotal = 3),
+            jwtService, userRepository
+        )
         val held = AtomicBoolean(true)
         whenever(jobService.get(any(), any(), any())).thenAnswer { invocation ->
             val id: UUID = invocation.getArgument(0)

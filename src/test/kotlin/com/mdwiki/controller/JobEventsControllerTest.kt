@@ -5,12 +5,19 @@ import com.mdwiki.dto.JobResponse
 import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.model.User
+import com.mdwiki.model.UserRole
+import com.mdwiki.repository.UserRepository
+import com.mdwiki.security.JwtScopes
 import com.mdwiki.service.JobService
+import com.mdwiki.service.JwtService
+import com.mdwiki.service.ParsedJwt
 import jakarta.servlet.AsyncEvent
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -44,6 +51,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * (emitter.complete() снимает asyncStarted, ждём его бbounded-поллингом — latch-семантика,
  * не тайминг): мок [JobService] отдаёт статусы детерминированно, по порядку вызовов.
  *
+ * Query-token fallback (Этап 7, native EventSource не умеет заголовки) — механизм tree-SSE
+ * ([EventsControllerTest]): пустой/невалидный токен и токен без пользователя → 401 пустым телом;
+ * валидный токен резолвится в identity, и дальше RBAC тот же, что у Bearer: своя задача стримится
+ * от имени пользователя токена, чужая → 404, ADMIN-токен видит всё, scope-токен → 403 как по заголовку.
+ * [JwtService]/[UserRepository] замоканы — они нужны только этому пути.
+ *
  * Лимиты Этапа 5 (дефолтный конфиг контекста: 8 стримов на пользователя, 32 суммарно): открытые
  * стримы держатся на latch (RUNNING, пока замкнут; CANCELLED после), поэтому «8 параллельных»,
  * «девятый получает 503» и «33-й получает 503» — не тайминговые допущения, а состояние мока.
@@ -60,6 +73,13 @@ class JobEventsControllerTest {
     @MockitoBean
     private lateinit var jobService: JobService
 
+    @MockitoBean
+    private lateinit var jwtService: JwtService
+
+    // Нужен JwtAuthenticationFilter (header-путь) и контроллеру для `?token=`.
+    @MockitoBean
+    private lateinit var userRepository: UserRepository
+
     private val jobId = UUID.randomUUID()
 
     @Test
@@ -69,6 +89,137 @@ class JobEventsControllerTest {
         }.andExpect {
             status { isUnauthorized() }
         }
+    }
+
+    @Test
+    fun `events with blank query token are 401 with empty body`() {
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "   ")
+        }.andExpect {
+            status { isUnauthorized() }
+            content { string("") }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `events with invalid query token are 401 with empty body`() {
+        whenever(jwtService.validateToken("bad")).thenReturn(false)
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "bad")
+        }.andExpect {
+            status { isUnauthorized() }
+            content { string("") }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `events with query token of unknown user are 401`() {
+        whenever(jwtService.validateToken("t")).thenReturn(true)
+        whenever(jwtService.parseToken("t")).thenReturn(
+            ParsedJwt(username = "ghost", scope = null, expiresAt = Instant.now().plusSeconds(60))
+        )
+        whenever(userRepository.findByUsername("ghost")).thenReturn(null)
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "t")
+        }.andExpect {
+            status { isUnauthorized() }
+            content { string("") }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `events with scoped query token are 403 like the bearer path`() {
+        // По заголовку такой токен отсекает ScopedJwtAuthorizationFilter; query-путь обязан быть не шире.
+        stubQueryUser("scoped", "alice", UserRole.ADMIN, scope = JwtScopes.JOBS_CANCEL)
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "scoped")
+        }.andExpect {
+            status { isForbidden() }
+            content { string("") }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `events with valid query token stream own job as the token user`() {
+        stubQueryUser("ok", "alice", UserRole.READER)
+        whenever(jobService.get(eq(jobId), eq("alice"), eq(false)))
+            .thenReturn(jobResponse(jobId, JobStatus.SUCCEEDED, progress = JobProgress(5, 5, 0)))
+
+        val mvcResult = startStream(token = "ok")
+        awaitStreamEnd(mvcResult)
+
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(mvcResult))
+            .andExpect(status().isOk())
+            .andExpect(content().contentTypeCompatibleWith(MediaType.TEXT_EVENT_STREAM))
+        val body = mvcResult.response.contentAsString
+        assertThat(body.countOf("event:snapshot")).isEqualTo(1)
+        assertThat(body.countOf("event:end")).isEqualTo(1)
+        assertThat(body).contains("\"status\":\"SUCCEEDED\"")
+
+        // identity — из токена, не из SecurityContext (он пуст): READER, не ADMIN
+        verify(jobService).get(eq(jobId), eq("alice"), eq(false))
+    }
+
+    @Test
+    fun `events with valid query token for foreign job are 404`() {
+        stubQueryUser("ok", "alice", UserRole.READER)
+        whenever(jobService.get(eq(jobId), eq("alice"), eq(false)))
+            .thenThrow(NotFoundException("Job not found"))
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "ok")
+        }.andExpect {
+            status { isNotFound() }
+            content { string("") }
+        }
+
+        verify(jobService).get(eq(jobId), eq("alice"), eq(false))
+    }
+
+    @Test
+    fun `events with admin query token read as admin`() {
+        stubQueryUser("root-token", "root", UserRole.ADMIN)
+        whenever(jobService.get(eq(jobId), eq("root"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.CANCELLED))
+
+        val mvcResult = startStream(token = "root-token")
+        awaitStreamEnd(mvcResult)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(mvcResult)).andExpect(status().isOk())
+        assertThat(mvcResult.response.contentAsString).contains("\"status\":\"CANCELLED\"")
+
+        verify(jobService).get(eq(jobId), eq("root"), eq(true))
+    }
+
+    @Test
+    @WithMockUser(username = "user", roles = ["READER"])
+    fun `bearer authentication wins over a query token`() {
+        // Токен другого (ADMIN) пользователя при валидном Bearer игнорируется — как у tree-SSE.
+        stubQueryUser("mallory-token", "mallory", UserRole.ADMIN)
+        whenever(jobService.get(eq(jobId), eq("user"), eq(false)))
+            .thenReturn(jobResponse(jobId, JobStatus.CANCELLED))
+
+        val mvcResult = startStream(token = "mallory-token")
+        awaitStreamEnd(mvcResult)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(mvcResult)).andExpect(status().isOk())
+
+        verify(jobService).get(eq(jobId), eq("user"), eq(false))
+        verify(jobService, never()).get(any(), eq("mallory"), any())
     }
 
     @Test
@@ -291,12 +442,27 @@ class JobEventsControllerTest {
         return (1..count).map { startStream(UUID.randomUUID()) }
     }
 
-    private fun startStream(id: UUID = jobId, username: String? = null): MvcResult {
+    private fun startStream(id: UUID = jobId, username: String? = null, token: String? = null): MvcResult {
         val builder = MockMvcRequestBuilders.get("/api/jobs/$id/events").accept(MediaType.TEXT_EVENT_STREAM)
         if (username != null) builder.with(SecurityMockMvcRequestPostProcessors.user(username).roles("READER"))
+        if (token != null) builder.param("token", token) // query-token fallback: SecurityContext пуст
         return mockMvc.perform(builder)
             .andExpect(MockMvcResultMatchers.request().asyncStarted())
             .andReturn()
+    }
+
+    /**
+     * Валидный `?token=` для [username] с ролью [role] (шаги контроллера — как JwtAuthenticationFilter:
+     * validate → parse → пользователь из БД); [scope] — для scoped-токенов.
+     */
+    private fun stubQueryUser(token: String, username: String, role: UserRole, scope: String? = null) {
+        whenever(jwtService.validateToken(token)).thenReturn(true)
+        whenever(jwtService.parseToken(token)).thenReturn(
+            ParsedJwt(username = username, scope = scope, expiresAt = Instant.now().plusSeconds(60))
+        )
+        whenever(userRepository.findByUsername(username)).thenReturn(
+            User(username = username, email = "$username@b", passwordHash = "x", role = role)
+        )
     }
 
     /** Стрим закрылся: `end` в теле, асинхронная фаза MVC доведена до конца (dispatch → onCompletion). */
