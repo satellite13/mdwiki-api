@@ -12,6 +12,8 @@ import com.mdwiki.security.JwtScopes
 import com.mdwiki.service.JobService
 import com.mdwiki.service.JwtService
 import com.mdwiki.service.ParsedJwt
+import io.jsonwebtoken.ExpiredJwtException
+import io.jsonwebtoken.JwtException
 import jakarta.servlet.AsyncEvent
 import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
@@ -52,9 +54,12 @@ import java.util.concurrent.atomic.AtomicBoolean
  * не тайминг): мок [JobService] отдаёт статусы детерминированно, по порядку вызовов.
  *
  * Query-token fallback (Этап 7, native EventSource не умеет заголовки) — механизм tree-SSE
- * ([EventsControllerTest]): пустой/невалидный токен и токен без пользователя → 401 пустым телом;
+ * ([EventsController]): пустой/невалидный токен и токен без пользователя → 401 пустым телом;
  * валидный токен резолвится в identity, и дальше RBAC тот же, что у Bearer: своя задача стримится
  * от имени пользователя токена, чужая → 404, ADMIN-токен видит всё, scope-токен → 403 как по заголовку.
+ * Precedence строгая и проверяется реальным заголовком (не @WithMockUser): «Bearer невалидный» +
+ * валидный `?token=` → 401 (query не подхватывается), валидный Bearer + валидный query → 200 от
+ * имени Bearer-пользователя; истёкший между validate и parse query-токен → 401, а не 500.
  * [JwtService]/[UserRepository] замоканы — они нужны только этому пути.
  *
  * Лимиты Этапа 5 (дефолтный конфиг контекста: 8 стримов на пользователя, 32 суммарно): открытые
@@ -106,7 +111,8 @@ class JobEventsControllerTest {
 
     @Test
     fun `events with invalid query token are 401 with empty body`() {
-        whenever(jwtService.validateToken("bad")).thenReturn(false)
+        // Как реальный JwtService на битой подписи: parseToken бросает, контроллер гасит это в 401.
+        whenever(jwtService.parseToken("bad")).thenThrow(JwtException("bad"))
 
         mockMvc.get("/api/jobs/$jobId/events") {
             accept = MediaType.TEXT_EVENT_STREAM
@@ -121,7 +127,6 @@ class JobEventsControllerTest {
 
     @Test
     fun `events with query token of unknown user are 401`() {
-        whenever(jwtService.validateToken("t")).thenReturn(true)
         whenever(jwtService.parseToken("t")).thenReturn(
             ParsedJwt(username = "ghost", scope = null, expiresAt = Instant.now().plusSeconds(60))
         )
@@ -220,6 +225,74 @@ class JobEventsControllerTest {
 
         verify(jobService).get(eq(jobId), eq("user"), eq(false))
         verify(jobService, never()).get(any(), eq("mallory"), any())
+    }
+
+    @Test
+    fun `invalid bearer header is 401 even with a valid query token`() {
+        // Реальный заголовок (не @WithMockUser): JwtAuthenticationFilter не аутентифицировал
+        // «Bearer bad» и молча пропустил запрос дальше по permitAll с пустым SecurityContext.
+        // Валидный ?token= (ADMIN другого пользователя) обязан НЕ подхватиться — иначе невалидный
+        // Bearer маскировался бы любым чужим query-токеном. Валидность явная по любой мере
+        // (validate и parse): тест не должен зависеть от того, какой из них вызывает контроллер.
+        whenever(jwtService.validateToken("bad")).thenReturn(false)
+        whenever(jwtService.validateToken("mallory-token")).thenReturn(true)
+        stubQueryUser("mallory-token", "mallory", UserRole.ADMIN)
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            header(HttpHeaders.AUTHORIZATION, "Bearer bad")
+            param("token", "mallory-token")
+        }.andExpect {
+            status { isUnauthorized() }
+            content { string("") }
+            request { asyncNotStarted() }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
+        verify(jwtService, never()).parseToken("mallory-token")
+    }
+
+    @Test
+    fun `valid bearer header wins over a valid query token`() {
+        // Оба токена валидны, личности разные: Bearer = bob (READER), ?token= = mallory (ADMIN).
+        // Стрим идёт от имени Bearer-пользователя: identity из SecurityContext, query игнорируется.
+        whenever(jwtService.validateToken("bob-token")).thenReturn(true)
+        whenever(jwtService.parseToken("bob-token")).thenReturn(
+            ParsedJwt(username = "bob", scope = null, expiresAt = Instant.now().plusSeconds(60))
+        )
+        whenever(userRepository.findByUsername("bob")).thenReturn(
+            User(username = "bob", email = "bob@b", passwordHash = "x", role = UserRole.READER)
+        )
+        stubQueryUser("mallory-token", "mallory", UserRole.ADMIN)
+        whenever(jobService.get(eq(jobId), eq("bob"), eq(false)))
+            .thenReturn(jobResponse(jobId, JobStatus.CANCELLED))
+
+        val mvcResult = startStream(bearer = "bob-token", token = "mallory-token")
+        awaitStreamEnd(mvcResult)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(mvcResult)).andExpect(status().isOk())
+
+        verify(jobService).get(eq(jobId), eq("bob"), eq(false))
+        verify(jobService, never()).get(any(), eq("mallory"), any())
+        verify(jwtService, never()).parseToken("mallory-token")
+    }
+
+    @Test
+    fun `query token that expires between validate and parse is 401 not 500`() {
+        // Раньше: validateToken → true, затем parseToken бросал ExpiredJwtException (токен истёк между
+        // вызовами) — необработанным, 500/406 вместо 401. Теперь единственный guard вокруг parse.
+        whenever(jwtService.validateToken("expiring")).thenReturn(true)
+        whenever(jwtService.parseToken("expiring")).thenThrow(ExpiredJwtException(null, null, "expired"))
+
+        mockMvc.get("/api/jobs/$jobId/events") {
+            accept = MediaType.TEXT_EVENT_STREAM
+            param("token", "expiring")
+        }.andExpect {
+            status { isUnauthorized() }
+            content { string("") }
+            request { asyncNotStarted() }
+        }
+
+        verify(jobService, never()).get(any(), any(), any())
     }
 
     @Test
@@ -442,10 +515,17 @@ class JobEventsControllerTest {
         return (1..count).map { startStream(UUID.randomUUID()) }
     }
 
-    private fun startStream(id: UUID = jobId, username: String? = null, token: String? = null): MvcResult {
+    private fun startStream(
+        id: UUID = jobId,
+        username: String? = null,
+        token: String? = null,
+        bearer: String? = null
+    ): MvcResult {
         val builder = MockMvcRequestBuilders.get("/api/jobs/$id/events").accept(MediaType.TEXT_EVENT_STREAM)
         if (username != null) builder.with(SecurityMockMvcRequestPostProcessors.user(username).roles("READER"))
-        if (token != null) builder.param("token", token) // query-token fallback: SecurityContext пуст
+        if (token != null) builder.param("token", token) // query-token fallback
+        // Реальный Authorization-заголовок: аутентифицирует JwtAuthenticationFilter (Bearer-путь).
+        if (bearer != null) builder.header(HttpHeaders.AUTHORIZATION, "Bearer $bearer")
         return mockMvc.perform(builder)
             .andExpect(MockMvcResultMatchers.request().asyncStarted())
             .andReturn()
@@ -453,10 +533,10 @@ class JobEventsControllerTest {
 
     /**
      * Валидный `?token=` для [username] с ролью [role] (шаги контроллера — как JwtAuthenticationFilter:
-     * validate → parse → пользователь из БД); [scope] — для scoped-токенов.
+     * parse → пользователь из БД); [scope] — для scoped-токенов. Отдельного validateToken нет:
+     * контроллер парсит один раз под runCatching.
      */
     private fun stubQueryUser(token: String, username: String, role: UserRole, scope: String? = null) {
-        whenever(jwtService.validateToken(token)).thenReturn(true)
         whenever(jwtService.parseToken(token)).thenReturn(
             ParsedJwt(username = username, scope = scope, expiresAt = Instant.now().plusSeconds(60))
         )

@@ -8,6 +8,7 @@ import com.mdwiki.security.JwtAuthDetails
 import com.mdwiki.security.JwtScopes
 import com.mdwiki.service.JobService
 import com.mdwiki.service.JwtService
+import jakarta.servlet.http.HttpServletRequest
 import org.slf4j.LoggerFactory
 import org.springframework.http.HttpHeaders
 import org.springframework.http.HttpStatus
@@ -38,11 +39,15 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * Аутентификация (Этап 7) — два пути, как у tree-SSE ([EventsController.subscribeTree]):
  * - `Authorization: Bearer` — основной: [com.mdwiki.security.JwtAuthenticationFilter] уже выставил
- *   Authentication, `?token=` при наличии заголовка игнорируется;
- * - `?token=` query-param — fallback для native EventSource (не умеет заголовки): путь в
- *   SecurityConfig `permitAll`, токен валидируется тем же [JwtService.validateToken], пустой или
- *   невалидный → 401 пустым телом. Токен в URL попадает в access-логи и историю браузера, поэтому
- *   новым клиентам, умеющим ставить заголовки, следует использовать Bearer.
+ *   Authentication. Precedence строгая: если заголовок присутствует, `?token=` игнорируется, а
+ *   пустой SecurityContext (токен невалиден/истёк/пользователь удалён — фильтр молча пропускает
+ *   запрос дальше по `permitAll`) → 401 без fallback. Иначе невалидный Bearer маскировался бы
+ *   любым чужим валидным query-токеном;
+ * - `?token=` query-param — fallback для native EventSource (не умеет заголовки), только при
+ *   полном отсутствии заголовка: путь в SecurityConfig `permitAll`, токен парсится тем же
+ *   [JwtService.parseToken] одной попыткой (любое исключение — подпись, истёк, в т.ч. между
+ *   проверкой и parse — → 401 пустым телом). Токен в URL попадает в access-логи и историю браузера,
+ *   поэтому новым клиентам, умеющим ставить заголовки, следует использовать Bearer.
  *   Отличие от tree-SSE: тот стрим глобальный и личность не нужна, а здесь RBAC по владельцу —
  *   поэтому query-токен ещё резолвится в Authentication теми же шагами, что
  *   [com.mdwiki.security.JwtAuthenticationFilter] (пользователь из БД, роль → `ROLE_*`), а
@@ -97,10 +102,18 @@ class JobEventsController(
     fun events(
         @PathVariable id: UUID,
         @RequestParam token: String?,
-        auth: Authentication?
+        auth: Authentication?,
+        request: HttpServletRequest
     ): ResponseEntity<SseEmitter> {
-        // Bearer-заголовок (уже в SecurityContext) — основной путь; `?token=` — только без него.
-        val authentication = auth ?: queryTokenAuth(token) ?: return unauthorized()
+        // Bearer-заголовок — основной путь; `?token=` — только при ПОЛНОМ отсутствии заголовка.
+        // Заголовок есть, а SecurityContext пуст → JwtAuthenticationFilter не смог его
+        // аутентифицировать (невалиден, истёк, пользователь удалён) и молча пропустил запрос по
+        // permitAll: 401 без fallback, иначе невалидный Bearer маскировался бы чужим query-токеном.
+        val authentication = when {
+            auth != null -> auth
+            request.getHeader(HttpHeaders.AUTHORIZATION) != null -> return unauthorized()
+            else -> queryTokenAuth(token) ?: return unauthorized()
+        }
         // Scope-токен из query-param не проходит ScopedJwtAuthorizationFilter (тот смотрит только
         // SecurityContext) — та же проверка здесь, чтобы ?token= не расширял права Bearer-пути.
         val scope = (authentication.details as? JwtAuthDetails)?.scope
@@ -309,15 +322,15 @@ class JobEventsController(
         auth.authorities.any { it.authority == "ROLE_ADMIN" }
 
     /**
-     * `?token=` → Authentication, или `null` (→ 401), если токена нет, он пуст/невалиден или
-     * пользователь не существует. Шаги — как в [com.mdwiki.security.JwtAuthenticationFilter]
-     * (валидация → parse → пользователь из БД → роль → `ROLE_*`), плюс [JwtAuthDetails.scope]
-     * в details — как у заголовочного пути.
+     * `?token=` → Authentication, или `null` (→ 401), если токена нет, он пуст, не парсится
+     * (невалидная подпись, истёк — в т.ч. между validateToken и parseToken, поэтому вместо связки
+     * «validate → parse» один guard) или пользователь не существует. Шаги — как в
+     * [com.mdwiki.security.JwtAuthenticationFilter] (parse → пользователь из БД → роль → `ROLE_*`),
+     * плюс [JwtAuthDetails.scope] в details — как у заголовочного пути.
      */
     private fun queryTokenAuth(token: String?): Authentication? {
         val rawToken = token?.trim()?.takeIf { it.isNotEmpty() } ?: return null
-        if (!jwtService.validateToken(rawToken)) return null
-        val parsed = jwtService.parseToken(rawToken)
+        val parsed = runCatching { jwtService.parseToken(rawToken) }.getOrNull() ?: return null
         val user = userRepository.findByUsername(parsed.username) ?: return null
         val authorities = listOf(SimpleGrantedAuthority("ROLE_${user.role.name}"))
         return UsernamePasswordAuthenticationToken(parsed.username, null, authorities).apply {

@@ -16,6 +16,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.whenever
 import org.springframework.http.HttpStatus
+import org.springframework.mock.web.MockHttpServletRequest
 import org.springframework.security.authentication.TestingAuthenticationToken
 import org.springframework.security.core.Authentication
 import org.springframework.security.core.context.SecurityContextHolder
@@ -50,8 +51,9 @@ class JobEventsControllerConfigTest {
         SecurityContextHolder.clearContext()
     }
 
-    /** Bearer-путь без query-токена: `events(id, token = null, auth)`. */
-    private fun JobEventsController.events(id: UUID, auth: Authentication) = events(id, null, auth)
+    /** Bearer-путь без query-токена: `events(id, token = null, auth, request)`; Authorization-заголовка нет. */
+    private fun JobEventsController.events(id: UUID, auth: Authentication) =
+        events(id, null, auth, MockHttpServletRequest())
 
     @Test
     fun `emitter timeout defaults to 1800 seconds`() {
