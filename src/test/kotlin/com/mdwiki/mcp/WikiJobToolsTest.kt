@@ -14,6 +14,7 @@ import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.eq
 import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
@@ -33,10 +34,11 @@ import java.util.UUID
  * - wait-семантика: терминальный статус до таймаута → waited=false + финальный DTO,
  *   таймаут → waited=true + последний снапшот;
  * - границы параметров: wait-окно 0..120, limit passthrough (окно 1..200 держит JobService),
- *   неизвестный статус/чужой jobId → MCP-ошибка.
+ *   неизвестный статус/чужой jobId → MCP-ошибка; params тулов передаётся в JobService как есть.
  *
- * Все wait-сценарии детерминированы: мок отдаёт статусы по порядку вызовов, а таймаут-тест
- * использует окно 0 (дедлайн истекает сразу, без сна) — никаких тайминговых предположений.
+ * Все wait-сценарии детерминированы: мок отдаёт статусы по порядку вызовов, а таймаут-тесты —
+ * окно 0 (дедлайн истекает сразу, без сна) и окно 1 с always-RUNNING моком (ветка «дедлайн
+ * истёк во время частичного сна») — никаких тайминговых предположений об исходе.
  */
 class WikiJobToolsTest {
 
@@ -69,6 +71,21 @@ class WikiJobToolsTest {
         assertThat(result).containsEntry("jobId", jobId.toString()).containsEntry("status", "QUEUED")
         verify(jobService).create(JobType.REINDEX_ALL, emptyMap(), "alice")
         // default waitTimeoutSec=0 — ожидания нет, get не вызывается
+        verify(jobService, never()).get(any(), any(), any())
+    }
+
+    @Test
+    fun `wiki_reindex_all passes params through to JobService verbatim`() {
+        whenever(jobService.create(eq(JobType.REINDEX_ALL), any(), eq("alice")))
+            .thenReturn(Job(id = jobId, type = JobType.REINDEX_ALL, ownerUsername = "alice"))
+
+        val params = mapOf<String, Any?>("iterations" to 3, "future-key" to "value")
+        val result = reindex.reindexAll(waitTimeoutSec = null, params = params)
+
+        assertThat(result).containsEntry("jobId", jobId.toString()).containsEntry("status", "QUEUED")
+        // passthrough: карта идёт в сервис ровно как пришла в тул; хендлер игнорирует
+        // неизвестные ключи (forward-compat), валидность держит JobService/хендлер
+        verify(jobService).create(JobType.REINDEX_ALL, params, "alice")
         verify(jobService, never()).get(any(), any(), any())
     }
 
@@ -167,6 +184,20 @@ class WikiJobToolsTest {
         assertThat(result).containsEntry("waited", true).containsEntry("status", "RUNNING")
         assertThat(result["progress"]).isEqualTo(mapOf("total" to 9, "done" to 4, "failed" to 0))
         verify(jobService, times(1)).get(eq(jobId), eq("alice"), eq(true))
+    }
+
+    @Test
+    fun `wiki_job_wait with a 1s window on an always-RUNNING job returns waited=true after partial sleeps`() {
+        whenever(jobService.get(eq(jobId), eq("alice"), eq(true)))
+            .thenReturn(jobResponse(jobId, JobStatus.RUNNING, progress = JobProgress(9, 4, 0)))
+
+        val result = waitTool.wait(jobId.toString(), timeoutSec = 1)
+
+        // не «окно 0»: дедлайн истекает во время частичного сна цикла — доказательство,
+        // что между двумя get прошёл реальный Thread.sleep(min(500, remaining))
+        verify(jobService, atLeast(2)).get(eq(jobId), eq("alice"), eq(true))
+        assertThat(result).containsEntry("waited", true).containsEntry("status", "RUNNING")
+        assertThat(result["progress"]).isEqualTo(mapOf("total" to 9, "done" to 4, "failed" to 0))
     }
 
     @Test

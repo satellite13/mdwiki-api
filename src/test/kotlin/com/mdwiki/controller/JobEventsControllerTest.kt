@@ -145,10 +145,13 @@ class JobEventsControllerTest {
         }.andReturn()
 
     /**
-     * Latch-семантика: ждём фактического появления `event:end` в теле стрима (bounded) —
-     * emitter пишет end и вызывает complete() подряд в одном потоке, так что после end
-     * стрим гарантированно завершён и содержит все снапшоты. Никаких тайминговых допущений:
-     * статусы отдаёт детерминированный мок, а сам сигнал — реальный байт стрима.
+     * Latch-семантика: ждём появления `event:end` в теле стрима, затем фактического завершения
+     * асинхронной фазы MVC. complete() прилетает через мкс после send(end), поэтому одного
+     * «end в теле» мало: asyncDispatch до завершения фазы падает по таймауту dispatch-latch
+     * ('async not complete', периодический флейк). [MvcResult.getAsyncResult] блокируется на
+     * latch'е завершения MVC — том же, на котором стоит asyncDispatch, — так что после нас он
+     * не ждёт и не падает. Никаких тайминговых допущений: статусы отдаёт детерминированный мок,
+     * а сигналы — реальный байт стрима и dispatch-latch MVC.
      */
     private fun awaitStreamEnd(mvcResult: MvcResult, timeoutMs: Long = 10_000) {
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -156,6 +159,7 @@ class JobEventsControllerTest {
             assertThat(System.currentTimeMillis()).isLessThan(deadline)
             Thread.sleep(10)
         }
+        mvcResult.getAsyncResult(maxOf(1, deadline - System.currentTimeMillis()))
     }
 
     private fun String.countOf(fragment: String): Int = split(fragment).size - 1

@@ -72,6 +72,11 @@ class JobEventsController(
         } catch (_: IOException) {
             emitter.complete()
             return okStream(emitter)
+        } catch (_: IllegalStateException) {
+            // Гонка с MVC-complete (onError снял cancelled / MVC закрыл ответ между тиком и send):
+            // это штатный путь дисконнекта, не ошибка — complete() идемпотентен, стрим уже закрыт.
+            emitter.complete()
+            return okStream(emitter)
         }
 
         if (first.status.isTerminal) {
@@ -119,6 +124,9 @@ class JobEventsController(
                 }
             } catch (_: IOException) {
                 return // клиент отвалился; MVC сообщит onError/onCompletion
+            } catch (_: IllegalStateException) {
+                // Гонка с MVC-complete: ответ уже закрыт — штатный дисконнект, не ошибка
+                return
             }
 
             if (snapshot.status.isTerminal) {
@@ -136,6 +144,8 @@ class JobEventsController(
             emitter.complete()
         } catch (_: IOException) {
             // клиент отвалился до end — стрим закроет MVC-обработка ошибки
+        } catch (_: IllegalStateException) {
+            // Гонка с MVC-complete между последним send-тиком и close: штатный дисконнект
         }
     }
 

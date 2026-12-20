@@ -18,14 +18,20 @@ class WikiReindexAllTool(private val jobService: JobService) {
         name = "wiki_reindex_all",
         description = "Start a full wiki reindex as a durable background job (async, resumable, with progress and per-page errors). " +
             "Returns jobId immediately; check wiki_job_status or block with wiki_job_wait. " +
-            "Requires ADMIN role (mirrors POST /api/jobs)."
+            "Requires ADMIN role (mirrors POST /api/jobs). " +
+            "params is optional and passed through to the job handler; unknown keys are ignored (forward compatibility)."
     )
     fun reindexAll(
         @McpToolParam(
             description = "Seconds to block waiting for the final job status, 0-120 (0 = return immediately; SYNC tool blocks the thread)",
             required = false
         )
-        waitTimeoutSec: Long? = null
+        waitTimeoutSec: Long? = null,
+        @McpToolParam(
+            description = "Optional job params (JSON object) passed through to the handler; unknown keys are ignored",
+            required = false
+        )
+        params: Map<String, Any?>? = null
     ): Map<String, Any?> {
         val username = currentUsername()
         // ADMIN-гейт как у REST (POST /api/jobs закрыт hasRole ADMIN в SecurityConfig);
@@ -35,7 +41,7 @@ class WikiReindexAllTool(private val jobService: JobService) {
         }
         val waitTimeoutSec = requireJobWaitSeconds(waitTimeoutSec ?: 0)
 
-        val job = jobService.create(JobType.REINDEX_ALL, emptyMap(), username)
+        val job = jobService.create(JobType.REINDEX_ALL, params ?: emptyMap(), username)
         val jobId = requireNotNull(job.id) { "Job is not persisted" }
 
         if (waitTimeoutSec == 0L) {
