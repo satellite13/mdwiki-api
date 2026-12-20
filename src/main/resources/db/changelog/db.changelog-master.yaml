@@ -29,3 +29,5 @@ databaseChangeLog:
       file: db/changelog/014-saved-view-filter-mode.yaml
   - include:
       file: db/changelog/015-jobs.yaml
+  - include:
+      file: db/changelog/016-jobs-idx.yaml

@@ -17,6 +17,7 @@ import org.mockito.kotlin.whenever
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.http.HttpHeaders
 import org.springframework.http.MediaType
 import org.springframework.mock.web.MockAsyncContext
 import org.springframework.security.test.context.support.WithMockUser
@@ -28,24 +29,26 @@ import org.springframework.test.web.servlet.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.content
+import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import java.io.IOException
 import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * SSE `/api/jobs/{id}/events`: RBAC идентичен GET /api/jobs/{id} (чужая/несуществующая → 404),
  * первый снапшот — сразу, переход RUNNING→CANCELLED виден подписчику, терминальная задача
  * закрывает стрим одним снапшотом + end. Ожидание — по факту завершения асинхронного запроса
- * (emitter.complete() снимает asyncStarted, ждём его бounded-поллингом — latch-семантика,
+ * (emitter.complete() снимает asyncStarted, ждём его бbounded-поллингом — latch-семантика,
  * не тайминг): мок [JobService] отдаёт статусы детерминированно, по порядку вызовов.
  *
- * Лимиты Этапа 5 (дефолтный конфиг контекста: 8 стримов на пользователя): открытые стримы
- * держатся на latch (RUNNING, пока замкнут; CANCELLED после), поэтому «8 параллельных» и
- * «девятый получает 503» — не тайминговые допущения, а состояние мока. Таймаут и дисконнект
- * контейнера эмулируются стрельбой AsyncListener'а из MockAsyncContext — именно его регистрирует
- * StandardServletAsyncWebRequest в реальном контейнере.
+ * Лимиты Этапа 5 (дефолтный конфиг контекста: 8 стримов на пользователя, 32 суммарно): открытые
+ * стримы держатся на latch (RUNNING, пока замкнут; CANCELLED после), поэтому «8 параллельных»,
+ * «девятый получает 503» и «33-й получает 503» — не тайминговые допущения, а состояние мока.
+ * Таймаут и дисконнект контейнера эмулируются стрельбой AsyncListener'а из MockAsyncContext —
+ * именно его регистрирует StandardServletAsyncWebRequest в реальном контейнере.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -228,6 +231,58 @@ class JobEventsControllerTest {
         assertFreshStreamAdmitted("flaky")
     }
 
+    @Test
+    @WithMockUser(username = "twice", roles = ["READER"])
+    fun `slot is released exactly once so the per-user counter is zero again after streams end`() {
+        // Дискриминирует двойной декремент: слот снимают и выход поллера (finally), и onCompletion
+        // контейнера (после asyncDispatch). Безусловный decrement вместо compareAndSet уводил бы счётчик
+        // в минус (8 закрытых → −8), и вторая восьмёрка лишь вернула бы его в 0 — девятый был бы допущен.
+        val held = AtomicBoolean(true)
+        whenever(jobService.get(any(), eq("twice"), eq(false))).thenAnswer { invocation ->
+            jobResponse(invocation.getArgument(0), if (held.get()) JobStatus.RUNNING else JobStatus.CANCELLED)
+        }
+        val firstIds = (1..8).map { UUID.randomUUID() }
+        val first = firstIds.map { startStream(it) }
+
+        held.set(false)
+        first.forEach { endStream(it) }
+        awaitPollersExit(firstIds)
+
+        // Счётчик обязан быть ровно 0: вторая восьмёрка допускается целиком, девятый — 503
+        held.set(true)
+        val second = (1..8).map { startStream(UUID.randomUUID()) }
+        try {
+            expectTooManyStreams("twice")
+        } finally {
+            held.set(false)
+            second.forEach { endStream(it) }
+        }
+    }
+
+    @Test
+    @WithMockUser(username = "crowd-5", roles = ["READER"])
+    fun `thirty third stream across users is 503 while every user is within the per-user limit`() {
+        // 4 пользователя × 8 (персональный лимит) = 32 = sseMaxStreamsTotal по умолчанию: 33-й стрим,
+        // пятому пользователю — 503 + Retry-After. Персональный лимит действует и до глобального.
+        val held = AtomicBoolean(true)
+        val users = (1..4).map { "crowd-$it" }
+        whenever(jobService.get(any(), any(), eq(false))).thenAnswer { invocation ->
+            jobResponse(invocation.getArgument(0), if (held.get()) JobStatus.RUNNING else JobStatus.CANCELLED)
+        }
+        val open = users.flatMap { user -> (1..8).map { startStream(UUID.randomUUID(), username = user) } }
+        try {
+            assertThat(open).hasSize(32)
+            expectTooManyStreams(users[0]) // 9-й первому пользователю — персональный лимит
+            expectTooManyStreams("crowd-5") // 33-й суммарно — глобальный лимит
+        } finally {
+            held.set(false)
+            open.forEach { endStream(it) }
+        }
+
+        // все 32 закрылись — глобальный счётчик свободен: пятому пользователю снова можно
+        assertFreshStreamAdmitted("crowd-5")
+    }
+
     /** 8 открытых RUNNING-стримов пользователя (лимит по умолчанию): каждый занял слот, поллеры тикают. */
     private fun openHeldStreams(username: String, count: Int = 8): List<MvcResult> {
         whenever(jobService.get(any(), eq(username), eq(false))).thenAnswer { invocation ->
@@ -242,6 +297,38 @@ class JobEventsControllerTest {
         return mockMvc.perform(builder)
             .andExpect(MockMvcResultMatchers.request().asyncStarted())
             .andReturn()
+    }
+
+    /** Стрим закрылся: `end` в теле, асинхронная фаза MVC доведена до конца (dispatch → onCompletion). */
+    private fun endStream(mvcResult: MvcResult) {
+        awaitStreamEnd(mvcResult)
+        mockMvc.perform(MockMvcRequestBuilders.asyncDispatch(mvcResult)).andExpect(status().isOk())
+    }
+
+    /** Лимит (персональный или глобальный): 503 + Retry-After, без тела, без async. */
+    private fun expectTooManyStreams(username: String) {
+        mockMvc.perform(
+            MockMvcRequestBuilders.get("/api/jobs/${UUID.randomUUID()}/events")
+                .accept(MediaType.TEXT_EVENT_STREAM)
+                .with(SecurityMockMvcRequestPostProcessors.user(username).roles("READER"))
+        )
+            .andExpect(status().isServiceUnavailable)
+            .andExpect(header().string(HttpHeaders.RETRY_AFTER, "5"))
+            .andExpect(content().string(""))
+            .andExpect(MockMvcResultMatchers.request().asyncNotStarted())
+    }
+
+    /**
+     * Поллеры стримов (daemon-потоки `job-events-{id}`) вышли: их finally с release() выполнен, а не
+     * «выполнится когда-нибудь» — иначе второй декремент мог бы проскочить уже после проверки ниже.
+     */
+    private fun awaitPollersExit(ids: List<UUID>, timeoutMs: Long = 10_000) {
+        val names = ids.map { "job-events-$it" }.toSet()
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (Thread.getAllStackTraces().keys.any { it.name in names }) {
+            assertThat(System.currentTimeMillis()).isLessThan(deadline)
+            Thread.sleep(10)
+        }
     }
 
     /**

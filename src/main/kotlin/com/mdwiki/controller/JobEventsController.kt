@@ -43,11 +43,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * - таймаут emitter'а конечный ([JobsRunnerConfig.sseTimeoutSeconds]): по истечении контейнер
  *   закрывает соединение (onTimeout), клиент переподписывается — «вечных» стримов нет;
  * - параллельных стримов на пользователя не больше [JobsRunnerConfig.sseMaxStreamsPerUser],
- *   превышение → 503 + `Retry-After` (без тела — см. 404 ниже). Слот снимается ровно один раз
- *   (`release` идемпотентен): колбэки контейнера не однократны и приходят в разных сочетаниях
- *   (timeout → completion, error без completion), а complete() до инициализации стрима вовсе
- *   не вешает колбэки (см. [acquireStream]) — поэтому явные выходы контроллера и выход поллера
- *   снимают слот сами.
+ *   а суммарно по всем пользователям — [JobsRunnerConfig.sseMaxStreamsTotal]; превышение → 503 +
+ *   `Retry-After` (без тела — см. 404 ниже). Слот снимается ровно один раз (`release` идемпотентен):
+ *   колбэки контейнера не однократны и приходят в разных сочетаниях (timeout → completion, error
+ *   без completion), а complete() до инициализации стрима вовсе не вешает колбэки (см.
+ *   [acquireStream]) — поэтому явные выходы контроллера и выход поллера снимают слот сами;
+ * - исключение до старта поллера (Jackson-сериализация снапшота, OOM при создании потока) тоже
+ *   снимает слот: поллера и инициализированного контейнером emitter'а ещё нет, снимать больше некому.
  *
  * 404 отдаётся пустым телом (как в [EventsController]): JSON-ошибку нельзя согласовать с
  * `Accept: text/event-stream` — ExceptionHandler дал бы HttpMediaTypeNotAcceptableException (406).
@@ -65,6 +67,9 @@ class JobEventsController(
     /** Открытые стримы по username; лимит — [JobsRunnerConfig.sseMaxStreamsPerUser]. */
     private val activeStreams = ConcurrentHashMap<String, AtomicInteger>()
 
+    /** Открытые стримы суммарно по всем пользователям; лимит — [JobsRunnerConfig.sseMaxStreamsTotal]. */
+    private val activeStreamsTotal = AtomicInteger(0)
+
     @GetMapping("/api/jobs/{id}/events", produces = [MediaType.TEXT_EVENT_STREAM_VALUE])
     fun events(@PathVariable id: UUID, auth: Authentication): ResponseEntity<SseEmitter> {
         val requester = auth.name
@@ -80,6 +85,25 @@ class JobEventsController(
         // Слот занимается после RBAC: 404 не расходует лимит и не раскрывает его чужим jobId.
         val release = acquireStream(requester) ?: return tooManyStreams()
 
+        // Всё до старта поллера — под одним catch: исключение здесь (JacksonException — RuntimeException,
+        // OOM при создании потока) иначе оставляло бы слот занятым навсегда — его снимают только
+        // поллер и колбэки контейнера, которых ещё нет.
+        try {
+            return subscribe(id, requester, isAdmin, first, release)
+        } catch (e: Throwable) {
+            release()
+            throw e
+        }
+    }
+
+    /** Подписка после занятия слота: emitter, первый снапшот, поллер (или закрытие терминальной задачи). */
+    private fun subscribe(
+        id: UUID,
+        requester: String,
+        isAdmin: Boolean,
+        first: JobResponse,
+        release: () -> Unit
+    ): ResponseEntity<SseEmitter> {
         val emitter = SseEmitter(config.sseTimeoutSeconds * 1000)
         val cancelled = AtomicBoolean(false)
         fun close() {
@@ -207,10 +231,13 @@ class JobEventsController(
     )
 
     /**
-     * Занимает слот стрима для [username]; `null` — лимит превышен. Возвращает идемпотентное снятие:
-     * слот снимают и колбэки контейнера, и явные выходы контроллера/поллера, поэтому декремент
-     * выполняется однократно (compareAndSet). Записи пользователей не удаляются: remove(key, counter)
-     * гонился бы с acquire того же counter'а и сбрасывал бы лимит.
+     * Занимает слот стрима для [username] — персональный и глобальный; `null` — лимит превышен.
+     * Глобальный проверяется после персонального: при отказе по глобальному персональный слот
+     * возвращается, а отказ по персональному глобальный счётчик не трогает. Возвращает идемпотентное
+     * снятие: слот снимают и колбэки контейнера, и явные выходы контроллера/поллера, поэтому
+     * декремент выполняется однократно (compareAndSet) — иначе счётчик уходил бы в минус и лимит
+     * переставал действовать. Записи пользователей не удаляются: remove(key, counter) гонился бы с
+     * acquire того же counter'а и сбрасывал бы лимит.
      */
     private fun acquireStream(username: String): (() -> Unit)? {
         val active = activeStreams.computeIfAbsent(username) { AtomicInteger(0) }
@@ -218,8 +245,18 @@ class JobEventsController(
             active.decrementAndGet()
             return null
         }
+        if (activeStreamsTotal.incrementAndGet() > config.sseMaxStreamsTotal) {
+            activeStreamsTotal.decrementAndGet()
+            active.decrementAndGet()
+            return null
+        }
         val released = AtomicBoolean(false)
-        return { if (released.compareAndSet(false, true)) active.decrementAndGet() }
+        return {
+            if (released.compareAndSet(false, true)) {
+                active.decrementAndGet()
+                activeStreamsTotal.decrementAndGet()
+            }
+        }
     }
 
     /** 503 без тела (как 404 выше) + `Retry-After`: клиент переподписывается, закрыв лишние стримы. */

@@ -192,3 +192,37 @@ RETURNING *;
 - [ ] reindex: прогресс, отмена, resume, per-item errors — интеграционными тестами
 - [ ] старые эндпоинты не изменены (обратная совместимость)
 - [ ] двухступенчатый ревью пройден на каждом этапе
+
+---
+
+## Итерация 2 (добавлена 2026-12-20 вечером)
+
+### Этап 5: API-мелкий пакет — cancel, mint-scope, SSE-лимиты, retention
+
+**Гол:** закрыть эксплуатационные пробелы, найденные при живой эксплуатации v0.1.21 (отменить job из чата было невозможно).
+
+- **Create** `src/main/kotlin/com/mdwiki/mcp/WikiJobCancelTool.kt` — `wiki_job_cancel(jobId)`: делегирует в JobService.requestCancel (владелец задачи — любой, ADMIN — чужая; QUEUED→CANCELLED, RUNNING→cancel_requested, terminal→409 → MCP-ошибка). По образцу WikiJobStatusTool.
+- **Modify** `MintScopedRestTokenUseCase` + `JwtScopes`: новый скоуп `jobs:cancel` → `POST /api/jobs/{id}/cancel`; `wiki_auth_token` — опциональный параметр scope (default `pages:import`).
+- **Modify** `JobEventsController`: конечный таймаут emitter (конфиг `mdwiki.jobs.sse-timeout-seconds`, default 1800) + лимит параллельных стримов на пользователя (конфиг `mdwiki.jobs.sse-max-streams-per-user`, default 8; превышение → 503 с Retry-After).
+- **Create** retention: scheduled-задача (раз в день) удаляет terminal jobs старше `mdwiki.jobs.retention-days` (default 30) — JobService-метод + тест.
+- Тесты на каждый пункт; полный `./gradlew test` зелёный. Commit: `feat(jobs): cancel mcp tool, scoped rest cancel, sse limits and retention`.
+
+### Этап 6: fullSync + bundle import → jobs (+ PKM-флейк)
+
+**Гол:** все долгие операции — durable-задачами с прогрессом/отменой/resume.
+
+- JobType `FULL_SYNC`: handler по паттерну ReindexAllJobHandler (курсорная итерация, прогресс, cancel, resume). Судьба синхронного `POST /api/sync` — решить на этапе (обратная совместимость против дублирования, обосновать отклонение).
+- `wiki_sync_full()` MCP-тул по образцу wiki_reindex_all.
+- Bundle import → job (долгие bundle'ы).
+- PKM-флейк: скоупинг reconcileFromDisk/pruneMissingFolders по contentDir (корень флейка PkmUserDeletionIntegrationTest — общий тестовый Postgres + чужой контекст hard-делит DB-only страницы).
+
+### Этап 7: SSE-прогресс в UI (репо mdwiki-frontend + backend-пункт)
+
+**Гол:** живой прогресс операций виден пользователю в интерфейсе, а не только через API/MCP.
+
+- Backend (mdwiki-api, этап 7): опциональный `?token=` query-param в `GET /api/jobs/{id}/events` для native EventSource (он не умеет `Authorization`-заголовок).
+- SSE-клиент `GET /api/jobs/{id}/events`.
+- UI-панель: активная job (тип, прогресс-бар done/total, failed, currentItem, per-item errors по раскрытию), живое обновление, терминальные статусы.
+- Витесты + vue-tsc; релиз v0.1.32.
+
+Слияние и релиз всей итерации — сводным диффом только после явного одобрения Николая.

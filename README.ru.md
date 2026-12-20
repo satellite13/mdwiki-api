@@ -189,7 +189,7 @@ PURGE_DATA=true ./scripts/undeploy-k8s.sh
 | `attachments:upload` | только `POST /api/attachments` |
 | `bundles:export` | `POST /api/bundles/preview` и `POST /api/bundles/export` |
 | `bundles:import` | только `POST /api/bundles/import` |
-| `jobs:cancel` | только `POST /api/jobs/{id}/cancel` (отмена своей фоновой задачи) |
+| `jobs:cancel` | только `POST /api/jobs/{id}/cancel` (отмена своей фоновой задачи; ADMIN — любой) |
 
 Ответ: `token`, `tokenType`, `scope`, `expiresAt`, `expiresInSeconds`, `usage`.
 

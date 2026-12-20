@@ -50,6 +50,7 @@ class JobsRunnerConfigValidationTest {
             val config = context.getBean(JobsRunnerConfig::class.java)
             assertThat(config.sseTimeoutSeconds).isEqualTo(1800)
             assertThat(config.sseMaxStreamsPerUser).isEqualTo(8)
+            assertThat(config.sseMaxStreamsTotal).isEqualTo(32)
             assertThat(config.retentionDays).isEqualTo(30)
         }
     }
@@ -59,13 +60,27 @@ class JobsRunnerConfigValidationTest {
         runner.withPropertyValues(
             "mdwiki.jobs.sse-timeout-seconds=60",
             "mdwiki.jobs.sse-max-streams-per-user=2",
+            "mdwiki.jobs.sse-max-streams-total=9",
             "mdwiki.jobs.retention-days=7"
         ).run { context ->
             assertThat(context).hasNotFailed()
             val config = context.getBean(JobsRunnerConfig::class.java)
             assertThat(config.sseTimeoutSeconds).isEqualTo(60)
             assertThat(config.sseMaxStreamsPerUser).isEqualTo(2)
+            assertThat(config.sseMaxStreamsTotal).isEqualTo(9)
             assertThat(config.retentionDays).isEqualTo(7)
+        }
+    }
+
+    @Test
+    fun `non-positive sse max streams total is rejected at binding time`() {
+        runner.withPropertyValues("mdwiki.jobs.sse-max-streams-total=0").run { context ->
+            assertThat(context).hasFailed()
+            assertThat(failureMessages(context.getStartupFailure()))
+                .anyMatch { it.contains("sseMaxStreamsTotal") || it.contains("sse-max-streams-total") }
+        }
+        runner.withPropertyValues("mdwiki.jobs.sse-max-streams-total=-32").run { context ->
+            assertThat(context).hasFailed()
         }
     }
 

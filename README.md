@@ -193,7 +193,7 @@ Optional `scope`. Requires EDITOR/ADMIN (via the owner's MCP API key).
 | `attachments:upload` | `POST /api/attachments` only |
 | `bundles:export` | `POST /api/bundles/preview` and `POST /api/bundles/export` |
 | `bundles:import` | `POST /api/bundles/import` only |
-| `jobs:cancel` | `POST /api/jobs/{id}/cancel` only (cancel own background job) |
+| `jobs:cancel` | `POST /api/jobs/{id}/cancel` only (cancel own (or ADMIN: any) background job) |
 
 Response: `token`, `tokenType`, `scope`, `expiresAt`, `expiresInSeconds`, `usage`.
 

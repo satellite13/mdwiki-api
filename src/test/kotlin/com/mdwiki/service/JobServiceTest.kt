@@ -7,6 +7,7 @@ import com.mdwiki.dto.JobPerItemError
 import com.mdwiki.dto.JobProgress
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
 import org.assertj.core.api.Assertions.assertThat
 import org.assertj.core.api.Assertions.assertThatThrownBy
@@ -32,6 +33,7 @@ import java.util.UUID
 class JobServiceTest {
     @Autowired lateinit var service: JobService
     @Autowired lateinit var jobs: JobRepository
+    @Autowired lateinit var claims: JobClaimRepository
     @Autowired lateinit var jdbc: JdbcTemplate
     @Autowired lateinit var mapper: ObjectMapper
     /** Jackson 3 mapper — тот, что Spring MVC использует для HTTP-тел. */
@@ -496,6 +498,31 @@ class JobServiceTest {
         assertThat(service.purgeTerminalJobsOlderThan(Instant.now().plusSeconds(60))).isZero()
     }
 
+    @Test
+    fun `purge deletes in batches of RETENTION_BATCH_SIZE until the batch comes back empty`() {
+        val cutoff = Instant.parse("2026-11-01T00:00:00Z")
+        val batchSize = JobService.RETENTION_BATCH_SIZE
+        val oldCount = batchSize * 2 + 500 // два полных батча и неполный, затем пустой
+        jdbc.update(
+            """
+            insert into jobs (type, owner_username, status, finished_at)
+            select 'REINDEX_ALL', 'alice', 'SUCCEEDED', '2026-10-01T00:00:00Z'::timestamptz from generate_series(1, ?)
+            """.trimIndent(),
+            oldCount
+        )
+        val fresh = insertJob("alice", JobStatus.FAILED, finishedAt = "2026-12-19T00:00:00Z")
+        val queued = insertJob("alice", JobStatus.QUEUED)
+
+        // Один батч — ровно batchSize строк; его tx закоммичена к возврату: счётчик читается снаружи без ожидания
+        assertThat(claims.deleteTerminalFinishedBeforeBatch(cutoff, batchSize)).isEqualTo(batchSize)
+        assertThat(countJobs()).isEqualTo(oldCount - batchSize + 2)
+
+        // Сервис докручивает батчи до пустого и суммирует: осталось oldCount − batchSize старых строк
+        assertThat(service.purgeTerminalJobsOlderThan(cutoff)).isEqualTo(oldCount - batchSize)
+        assertThat(remainingIds()).containsExactlyInAnyOrder(fresh, queued)
+        assertThat(service.purgeTerminalJobsOlderThan(cutoff)).isZero()
+    }
+
     /**
      * Эмуляция claimNext (Этап 2): единственное место, где растёт `attempt`; возвращает новый токен.
      * Как настоящий claimNext, ставит `started_at = now()` от часов БД (markRunning его не трогает).
@@ -540,4 +567,6 @@ class JobServiceTest {
     }
 
     private fun remainingIds(): List<UUID> = jdbc.queryForList("select id from jobs", UUID::class.java).filterNotNull()
+
+    private fun countJobs(): Int = jdbc.queryForObject("select count(*) from jobs", Int::class.java)!!
 }

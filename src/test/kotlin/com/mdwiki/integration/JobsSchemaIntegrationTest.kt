@@ -17,6 +17,7 @@ import java.util.UUID
  * Этап 1 jobs: Liquibase применяет `015-jobs`, таблица и индексы на месте, строка
  * проходит через JPA-сущность (jsonb-поля, defaults). Контекст поднимается с
  * `ddl-auto: validate`, поэтому несовпадение сущности и DDL роняет весь класс.
+ * `016-jobs-idx` (Этап 5) — partial index под retention-батчи.
  */
 @SpringBootTest
 class JobsSchemaIntegrationTest {
@@ -25,17 +26,26 @@ class JobsSchemaIntegrationTest {
     @Autowired lateinit var mapper: ObjectMapper
 
     @Test
-    fun `015-jobs changeSet is applied with table and indexes`() {
+    fun `015-jobs and 016-jobs-idx changeSets are applied with table and indexes`() {
         assertThat(jdbc.queryForObject("select to_regclass('public.jobs') is not null", Boolean::class.java)).isTrue()
         assertThat(jdbc.queryForList(
             "select id from databasechangelog where id = '015-jobs' and author = 'mdwiki'", String::class.java
         )).containsExactly("015-jobs")
+        assertThat(jdbc.queryForList(
+            "select id from databasechangelog where id = '016-jobs-idx' and author = 'mdwiki'", String::class.java
+        )).containsExactly("016-jobs-idx")
 
         val indexes = jdbc.queryForList(
             "select indexname from pg_indexes where schemaname = current_schema() and tablename = 'jobs'",
             String::class.java
         )
-        assertThat(indexes).contains("idx_jobs_claim", "idx_jobs_type_status", "idx_jobs_owner_created")
+        assertThat(indexes).contains("idx_jobs_claim", "idx_jobs_type_status", "idx_jobs_owner_created", "idx_jobs_terminal_finished")
+
+        // retention идёт по partial index: только terminal-строки с finished_at
+        assertThat(jdbc.queryForObject(
+            "select indexdef from pg_indexes where schemaname = current_schema() and indexname = 'idx_jobs_terminal_finished'",
+            String::class.java
+        )).contains("(finished_at)").contains("WHERE")
 
         val columns = jdbc.queryForList(
             """

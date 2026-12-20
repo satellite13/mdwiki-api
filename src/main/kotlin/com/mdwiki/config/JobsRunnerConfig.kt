@@ -46,6 +46,12 @@ data class JobsRunnerConfig(
     @field:Positive val sseTimeoutSeconds: Long = 1800,
     /** Лимит одновременно открытых SSE-стримов на пользователя; превышение → 503 + Retry-After. */
     @field:Positive val sseMaxStreamsPerUser: Int = 8,
+    /**
+     * Лимит одновременно открытых SSE-стримов суммарно (все пользователи): каждый стрим —
+     * daemon-поток поллера и соединение, персонального лимита мало (4 пользователя × 8 = 32
+     * потока без верхней границы по числу пользователей). Превышение → 503 + Retry-After.
+     */
+    @field:Positive val sseMaxStreamsTotal: Int = 32,
     /** Retention: завершённые задачи, завершившиеся раньше чем N дней назад, удаляются раз в день. */
     @field:Positive val retentionDays: Int = 30
 )

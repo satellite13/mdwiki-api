@@ -34,6 +34,9 @@ class JobClaimRepository(
      */
     private val claimTransaction = TransactionTemplate(transactionManager)
 
+    /** Retention-батч ([deleteTerminalFinishedBeforeBatch]): своя короткая tx на каждый батч (REQUIRED). */
+    private val purgeTransaction = TransactionTemplate(transactionManager)
+
     /** Данные одной попытки из `RETURNING *` claim'а; [type] — сырое имя типа (может не иметь handler'а). */
     data class ClaimedJob(
         val id: UUID,
@@ -247,13 +250,26 @@ class JobClaimRepository(
     ) == 1
 
     /**
-     * Retention ([com.mdwiki.service.jobs.JobRetentionTask]): удаляет terminal-задачи, завершившиеся
-     * раньше [cutoff]. Возраст считается по `finished_at`, который у terminal-задачи проставляют все
-     * три пути завершения ([finish], `JobService.requestCancel` из QUEUED, [requeueExpired]); QUEUED/RUNNING
-     * не попадают под правило по статусу. Возвращает число удалённых строк.
+     * Retention ([com.mdwiki.service.jobs.JobRetentionTask]), один батч: удаляет до [batchSize]
+     * terminal-задач, завершившихся раньше [cutoff]. Возраст считается по `finished_at`, который у
+     * terminal-задачи проставляют все три пути завершения ([finish], `JobService.requestCancel` из
+     * QUEUED, [requeueExpired]); QUEUED/RUNNING не попадают под правило по статусу. Подзапрос с
+     * LIMIT срезает батч через partial index `idx_jobs_terminal_finished` (changelog 016-jobs-idx);
+     * `0` — строк не осталось. Каждый батч — собственная короткая tx ([purgeTransaction]): один DELETE
+     * на всю историю держал бы блокировки и connection всё время выполнения и копил бы dead tuples
+     * одной транзакцией.
      */
-    fun deleteTerminalFinishedBefore(cutoff: Instant): Int = jdbc.update(
-        "DELETE FROM jobs WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND finished_at < ?",
-        Timestamp.from(cutoff)
-    )
+    fun deleteTerminalFinishedBeforeBatch(cutoff: Instant, batchSize: Int): Int = purgeTransaction.execute {
+        jdbc.update(
+            """
+            DELETE FROM jobs
+            WHERE id IN (
+              SELECT id FROM jobs
+              WHERE status IN ('SUCCEEDED', 'FAILED', 'CANCELLED') AND finished_at < ?
+              LIMIT ?
+            )
+            """.trimIndent(),
+            Timestamp.from(cutoff), batchSize
+        )
+    }
 }

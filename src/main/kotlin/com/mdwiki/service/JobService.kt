@@ -157,11 +157,20 @@ class JobService(
 
     /**
      * Retention: удаляет terminal-задачи (SUCCEEDED/FAILED/CANCELLED), завершившиеся раньше [cutoff];
-     * QUEUED/RUNNING не трогает. Возвращает число удалённых строк. Вызывает ежедневный
+     * QUEUED/RUNNING не трогает. Батчами по [RETENTION_BATCH_SIZE] до пустого батча
+     * ([JobClaimRepository.deleteTerminalFinishedBeforeBatch]) — каждый батч в собственной короткой tx,
+     * поэтому метод не @Transactional и вызывать его надо вне внешней tx (иначе батчи сольются в одну
+     * длинную). Возвращает суммарное число удалённых строк. Вызывает ежедневный
      * [com.mdwiki.service.jobs.JobRetentionTask] с cutoff = now − retention-days.
      */
-    @Transactional
-    fun purgeTerminalJobsOlderThan(cutoff: Instant): Int = claims.deleteTerminalFinishedBefore(cutoff)
+    fun purgeTerminalJobsOlderThan(cutoff: Instant): Int {
+        var purged = 0
+        while (true) {
+            val deleted = claims.deleteTerminalFinishedBeforeBatch(cutoff, RETENTION_BATCH_SIZE)
+            if (deleted == 0) return purged
+            purged += deleted
+        }
+    }
 
     // ---- helpers ----
 
@@ -199,5 +208,7 @@ class JobService(
         private const val MAX_ITEM_LENGTH = 512
         private const val MAX_CURSOR_LENGTH = 512
         private const val MAX_ERROR_LENGTH = 4000
+        /** Строк на один retention-батч ([purgeTerminalJobsOlderThan]): 1000 коротких DELETE вместо одного длинного. */
+        const val RETENTION_BATCH_SIZE = 1000
     }
 }
