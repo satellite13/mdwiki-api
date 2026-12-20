@@ -145,6 +145,7 @@ class JobServiceTest {
         val response = service.requestCancel(job.id!!, "alice", isAdmin = false)
 
         assertThat(response.status).isEqualTo(JobStatus.RUNNING)
+        assertThat(response.cancelRequested).isTrue()
         assertThat(response.finishedAt).isNull()
         val stored = jobs.findById(job.id!!).orElseThrow()
         assertThat(stored.status).isEqualTo(JobStatus.RUNNING)

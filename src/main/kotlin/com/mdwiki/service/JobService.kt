@@ -80,7 +80,8 @@ class JobService(
         return toResponse(jobs.saveAndFlush(job), detailed = true)
     }
 
-    // ---- Внутреннее для runner'а/хендлеров (Этап 2+); каждый вызов продлевает lease ----
+    // ---- Внутреннее для runner'а/хендлеров (Этап 2+); lease продлевают markRunning/reportProgress/updateCursor,
+    // appendPerItemError и finish lease не трогают (finish только обнуляет его) ----
 
     @Transactional
     fun markRunning(id: UUID, leaseSeconds: Long = defaultLeaseSeconds): Boolean {
@@ -137,6 +138,7 @@ class JobService(
         id = requireNotNull(job.id) { "Job is not persisted" },
         type = job.type,
         status = job.status,
+        cancelRequested = job.cancelRequested,
         ownerUsername = job.ownerUsername,
         progress = JobProgress(job.progressTotal, job.progressDone, job.progressFailed),
         currentItem = job.currentItem,

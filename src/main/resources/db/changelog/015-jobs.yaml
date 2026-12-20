@@ -31,4 +31,4 @@ databaseChangeLog:
               CREATE INDEX idx_jobs_owner_created ON jobs (owner_username, created_at DESC);
       rollback:
         - sql:
-            sql: DROP TABLE jobs;
+            sql: DROP TABLE IF EXISTS jobs;
