@@ -106,6 +106,10 @@ tasks.withType<Test> {
     jvmArgs("--enable-native-access=ALL-UNNAMED")
     environment("SPRING_DATASOURCE_HIKARI_MAXIMUM_POOL_SIZE", "1")
     environment("MDWIKI_INDEXING_STARTUP_ENABLED", "false")
+    // Runner jobs в общем тестовом контексте выключен: разбирая очередь, он ломал бы тесты,
+    // создающие QUEUED jobs (JobServiceTest и др.). JobRunnerIntegrationTest включает его
+    // локальными properties и управляет claim'ами через processDueNow().
+    environment("MDWIKI_JOBS_STARTUP_ENABLED", "false")
     // mdwiki.jwt.secret обязателен (дефолта больше нет); тестовый, не для prod.
     environment("JWT_SECRET", "integration-test-jwt-secret-do-not-use-in-production")
     testLogging {

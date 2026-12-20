@@ -10,10 +10,10 @@ import com.mdwiki.error.NotFoundException
 import com.mdwiki.model.Job
 import com.mdwiki.model.JobStatus
 import com.mdwiki.model.JobType
+import com.mdwiki.config.JobsRunnerConfig
 import com.mdwiki.repository.JobClaimRepository
 import com.mdwiki.repository.JobRepository
 import com.mdwiki.util.PersistentInstant
-import org.springframework.beans.factory.annotation.Value
 import org.springframework.data.domain.PageRequest
 import org.springframework.data.domain.Sort
 import org.springframework.stereotype.Service
@@ -28,16 +28,15 @@ import java.util.UUID
  *
  * Runner-хелперы (markRunning/reportProgress/updateCursor/appendPerItemError/finish) —
  * однотабличные UPDATE через [JobClaimRepository]: каждый heartbeat продлевает `lease_until`
- * (от часов БД), записи действуют только для RUNNING и сверяют fencing-токен `attempt`
- * (см. блок ниже). Сам runner (claim/recovery) — Этап 2.
+ * (от часов БД), записи действуют только для RUNNING и сверяют fencing-токен `attempt`.
+ * Runner (claim/recovery/dispatch) — [com.mdwiki.service.jobs.JobRunner].
  */
 @Service
 class JobService(
     private val jobs: JobRepository,
     private val claims: JobClaimRepository,
     private val mapper: ObjectMapper,
-    @param:Value("\${mdwiki.jobs.lease-seconds:120}") private val defaultLeaseSeconds: Long,
-    @param:Value("\${mdwiki.jobs.per-item-errors-cap:50}") private val perItemErrorsCap: Int
+    private val config: JobsRunnerConfig
 ) {
 
     @Transactional
@@ -82,22 +81,23 @@ class JobService(
         return toResponse(jobs.saveAndFlush(job), detailed = true)
     }
 
-    // ---- Внутреннее для runner'а/хендлеров (Этап 2+); lease продлевают markRunning/reportProgress/updateCursor,
+    // ---- Внутреннее для runner'а/хендлеров; lease продлевают markRunning/reportProgress/updateCursor,
     // appendPerItemError и finish lease не трогают (finish только обнуляет его) ----
     //
     // Контракт вызова: вызывать строго вне внешней транзакции — каждый вызов = отдельная короткая tx
     // (TransactionTemplate per step, как в DeferredPageIndexer); handler-тело без @Transactional.
     // Долгая handler-транзакция держала бы строку/connection и не давала бы heartbeat'ам коммититься,
-    // а zombie-воркер не отличался бы от живого по lease. Guard на isActualTransactionActive добавит Этап 2.
+    // а zombie-воркер не отличался бы от живого по lease. Guard на isActualTransactionActive —
+    // в JobRunner (перед claim/dispatch).
     //
-    // [attempt] — fencing-токен попытки. Его инкрементирует и возвращает только claimNext (Этап 2);
-    // воркер передаёт токен во все вызовы, и записи zombie-воркера с устаревшим токеном
-    // (пережившего recovery, когда задачу перехватил новый воркер) отклоняются: он не может
-    // затереть прогресс/курсор/ошибки живого воркера и не может завершить задачу частично.
+    // [attempt] — fencing-токен попытки. Его инкрементирует и возвращает только claimNext
+    // (JobClaimRepository.claimNext); воркер передаёт токен во все вызовы, и записи zombie-воркера
+    // с устаревшим токеном (пережившего recovery, когда задачу перехватил новый воркер) отклоняются:
+    // он не может затереть прогресс/курсор/ошибки живого воркера и не может завершить задачу частично.
 
     /** Первый шаг после claim/recovery; повторный вызов на живой lease вернёт false (см. [JobClaimRepository.markRunning]). */
     @Transactional
-    fun markRunning(id: UUID, leaseSeconds: Long = defaultLeaseSeconds): Boolean =
+    fun markRunning(id: UUID, leaseSeconds: Long = config.leaseSeconds): Boolean =
         claims.markRunning(id, startedAt = PersistentInstant.now(), leaseSeconds = leaseSeconds)
 
     /** [failed] и [currentItem] = null оставляют прежние значения; lease продлевается. `currentItem` обрезается до `varchar(512)`. */
@@ -110,12 +110,16 @@ class JobService(
         currentItem: String? = null,
         failed: Int? = null
     ): Boolean = claims.updateProgress(
-        id, attempt, done, total, failed, currentItem?.take(MAX_ITEM_LENGTH), defaultLeaseSeconds
+        id, attempt, done, total, failed, currentItem?.take(MAX_ITEM_LENGTH), config.leaseSeconds
     )
 
     @Transactional
     fun updateCursor(id: UUID, attempt: Int, cursor: String): Boolean =
-        claims.updateCursor(id, attempt, cursor, defaultLeaseSeconds)
+        claims.updateCursor(id, attempt, cursor, config.leaseSeconds)
+
+    /** SELECT `cancel_requested` для кооперативной отмены; отсутствующий attempt (zombie) → true. */
+    @Transactional(readOnly = true)
+    fun isCancelRequested(id: UUID, attempt: Int): Boolean = claims.isCancelRequested(id, attempt)
 
     /** Возвращает false, если задача не RUNNING/attempt устарел; при достижении cap запись молча не добавляется. */
     @Transactional
@@ -123,7 +127,7 @@ class JobService(
         id,
         attempt,
         mapper.writeValueAsString(JobPerItemError(item.take(MAX_ITEM_LENGTH), message.take(MAX_ERROR_LENGTH))),
-        perItemErrorsCap
+        config.perItemErrorsCap
     )
 
     /**

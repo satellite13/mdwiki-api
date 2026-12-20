@@ -35,6 +35,15 @@ spring:
 mdwiki:
   indexing:
     startup-enabled: ${MDWIKI_INDEXING_STARTUP_ENABLED:true}
+  jobs:
+    # Runner jobs (см. JobsRunnerConfig): lease продлевается от часов БД, attempt растёт только в claimNext.
+    runner-threads: ${MDWIKI_JOBS_RUNNER_THREADS:2}
+    poll-interval-ms: ${MDWIKI_JOBS_POLL_INTERVAL_MS:500}
+    lease-seconds: ${MDWIKI_JOBS_LEASE_SECONDS:120}
+    max-attempts: ${MDWIKI_JOBS_MAX_ATTEMPTS:3}
+    per-item-errors-cap: ${MDWIKI_JOBS_PER_ITEM_ERRORS_CAP:50}
+    # В тестах выключен глобально (build.gradle test env), чтобы общий контекст не разбирал очереди чужих тестов.
+    startup-enabled: ${MDWIKI_JOBS_STARTUP_ENABLED:true}
   # Сколько строк стека писать в лог на одно исключение (logback LOG_EXCEPTION_CONVERSION_WORD)
   logging:
     stacktrace-max-lines: ${MDWIKI_LOG_STACKTRACE_LINES:16}

@@ -19,16 +19,105 @@ import java.util.UUID
  *
  * Часы: `lease_until` всегда вычисляется в SQL от `now()` БД, чтобы skew часов JVM не укорачивал
  * lease относительно `claim`-запросов других воркеров.
- *
- * Claim (`FOR UPDATE SKIP LOCKED`), renewLease и requeueExpired добавляются в Этапе 2 (JobRunner).
  */
 @Repository
 class JobClaimRepository(private val jdbc: JdbcTemplate) {
 
+    /** Данные одной попытки из `RETURNING *` claim'а; [type] — сырое имя типа (может не иметь handler'а). */
+    data class ClaimedJob(
+        val id: UUID,
+        val type: String,
+        val attempt: Int,
+        val paramsJson: String,
+        val cursor: String?
+    )
+
     /**
-     * QUEUED → RUNNING; RUNNING с истёкшим lease → RUNNING (recovery). `started_at` фиксируется при
-     * первом запуске и переживает повторные попытки; `attempt` не меняется — счётчик ведёт только
-     * `claimNext`.
+     * Единственная точка инкремента `attempt`: QUEUED или RUNNING с истёкшим lease → RUNNING
+     * с новым lease от часов БД, `attempt = attempt + 1` возвращается как fencing-токен.
+     * Взаимоисключение по типу (один RUNNING на type) — через NOT EXISTS, конкуренты —
+     * через FOR UPDATE SKIP LOCKED. `attempt > maxAttempts` не claim'ится: такие задачи
+     * завершает recovery ([requeueExpired]).
+     */
+    fun claimNext(leaseSeconds: Long, maxAttempts: Int): ClaimedJob? = jdbc.query(
+        """
+        UPDATE jobs
+        SET status = 'RUNNING', started_at = now(), attempt = attempt + 1,
+            lease_until = now() + make_interval(secs => ?)
+        WHERE id = (
+          SELECT id FROM jobs j
+          WHERE (j.status = 'QUEUED' OR (j.status = 'RUNNING' AND j.lease_until < now()))
+            AND j.attempt <= ?
+            AND NOT EXISTS (SELECT 1 FROM jobs r WHERE r.type = j.type AND r.status = 'RUNNING' AND r.id <> j.id)
+          ORDER BY j.created_at
+          FOR UPDATE SKIP LOCKED
+          LIMIT 1
+        )
+        RETURNING *
+        """.trimIndent(),
+        { rs, _ -> ClaimedJob(
+            rs.getObject("id", UUID::class.java),
+            rs.getString("type"),
+            rs.getInt("attempt"),
+            rs.getString("params"),
+            rs.getString("last_cursor")
+        ) },
+        // make_interval(secs => int4) — биндим Int, чтобы тип параметра совпал с сигнатурой функции
+        leaseSeconds.toInt(),
+        maxAttempts
+    ).firstOrNull()
+
+    /**
+     * Startup-recovery: возвращает RUNNING с истёкшим lease в работу или в терминальный статус,
+     * БЕЗ инкремента attempt — счётчик растёт только в [claimNext]. Приоритет веток (порядок
+     * UPDATE важен): `cancel_requested` → CANCELLED («не заново в работу», result — как при
+     * кооперативной отмене), `attempt > maxAttempts` → FAILED `exceeded max attempts`,
+     * остальные → QUEUED; их поднимет следующий claim с attempt+1.
+     * Каждый UPDATE атомарен, поэтому три отдельных стейтмента без общей транзакции консистентны.
+     */
+    fun requeueExpired(maxAttempts: Int): Int {
+        val cancelled = jdbc.update(
+            """
+            UPDATE jobs
+            SET status = 'CANCELLED', finished_at = now(), lease_until = NULL,
+                result = jsonb_build_object('cancelledAt',
+                    jsonb_build_object('done', progress_done, 'total', progress_total))
+            WHERE status = 'RUNNING' AND lease_until < now() AND cancel_requested
+            """.trimIndent()
+        )
+        val exceeded = jdbc.update(
+            """
+            UPDATE jobs
+            SET status = 'FAILED', finished_at = now(), lease_until = NULL, error = 'exceeded max attempts'
+            WHERE status = 'RUNNING' AND lease_until < now() AND attempt > ?
+            """.trimIndent(),
+            maxAttempts
+        )
+        val requeued = jdbc.update(
+            """
+            UPDATE jobs
+            SET status = 'QUEUED', lease_until = NULL
+            WHERE status = 'RUNNING' AND lease_until < now()
+            """.trimIndent()
+        )
+        return cancelled + exceeded + requeued
+    }
+
+    /**
+     * SELECT `cancel_requested` для кооперативной отмены ([com.mdwiki.service.jobs.JobHandle.checkCancelled]).
+     * Строки с этим attempt нет (воркер стал zombie и его попытку перехватили) → `true`:
+     * handler'у пора остановиться, его записи всё равно отклоняются.
+     */
+    fun isCancelRequested(id: UUID, attempt: Int): Boolean = jdbc.query(
+        "SELECT cancel_requested FROM jobs WHERE id = ? AND attempt = ?",
+        { rs, _ -> rs.getBoolean("cancel_requested") },
+        id, attempt
+    ).firstOrNull() ?: true
+
+    /**
+     * QUEUED → RUNNING; RUNNING с истёкшим lease → RUNNING (recovery). `started_at` проставляется
+     * claim'ом (`now()` БД) на каждую попытку; COALESCE сохраняет его, если claim не задал. `attempt`
+     * не меняется — счётчик ведёт только [claimNext].
      *
      * Контракт: вызывается только как первый шаг после claim/recovery (в той же короткой tx, что и
      * claim). Повторный вызов на живой lease вернёт false — задачу живого воркера нельзя «переподнять».

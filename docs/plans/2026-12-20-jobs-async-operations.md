@@ -19,7 +19,7 @@
 1. **Именование:** `/api/jobs`, классы `Job*`. `/api/tasks` и `Task*` ЗАНЯТЫ PKM-чекбоксами (TaskController = OpenTaskService) — не пересекаться.
 2. **Хранение:** таблица `jobs` (не переиспользуем `page_index_queue` — там ключ page_id и строка удаляется при успехе, нет owner/прогресса).
 3. **Статусы:** `QUEUED → RUNNING → SUCCEEDED | FAILED | CANCELLED`; cancel кооперативный через `cancel_requested` (проверка в цикле обработчика).
-4. **Resumable:** у job есть `last_cursor` (text) — обработчик продолжает с курсора; recovery при старте: `RUNNING` с истёкшим `lease_until` → возврат в `QUEUED` (attempt+1, max 3, затем FAILED).
+4. **Resumable:** у job есть `last_cursor` (text) — обработчик продолжает с курсора; recovery при старте: `RUNNING` с истёкшим `lease_until` → возврат в `QUEUED` БЕЗ инкремента attempt (его растит только claimNext); если attempt уже > maxAttempts при recovery — сразу FAILED (`exceeded max attempts`).
 5. **Конкурентность:** взаимоисключение по типу job (в claim: не брать job, если такой же type в RUNNING); НЕ держать `SyncService.wikiSyncLock` на весь reindex (это и есть улучшение: watcher/fullSync больше не замирают на минуты). RAG-индексация страницы — в собственной транзакции `RagService.indexPage` (как сейчас).
 6. **RBAC:** зеркалим существующие роли `SyncController` (проверить `@PreAuthorize` у `POST /api/sync/reindex`; ожидаемо ADMIN). Чтение jobs: owner или ADMIN.
 7. **Лимиты:** конфиг `mdwiki.jobs.*`: runner-threads=2, poll-interval-ms=500, lease-seconds=120, max-attempts=3, per-item-errors-cap=50.
@@ -106,7 +106,7 @@ Rollback: `DROP TABLE jobs;`. `JobType` v1 = `REINDEX_ALL` (enum расширя�
 **Семантика claim (JobClaimRepository.claimNext):**
 ```sql
 UPDATE jobs SET status='RUNNING', started_at=now(), attempt=attempt+1,
-       lease_until=now() + make_interval(secs => :leaseSeconds), last_cursor=COALESCE(last_cursor, '')
+       lease_until=now() + make_interval(secs => :leaseSeconds)
 WHERE id = (
   SELECT id FROM jobs j
   WHERE (j.status='QUEUED' OR (j.status='RUNNING' AND j.lease_until < now()))
@@ -122,7 +122,7 @@ RETURNING *;
 - Поток(и) `jobs-runner` пулят `claimNext` каждые `poll-interval-ms`; на каждый claimed job — handler из контекста по type (нет handler'а → job FAILED с ошибкой «no handler»).
 - `JobHandle.checkCancelled()` читает `cancel_requested` из БД (каждый вызов — SELECT, дёшево на фоне минутных операций); при true handler завершает цикл → статус `CANCELLED` (result: `{cancelledAt: done/total}`).
 - Lease продлевается при каждом `reportProgress`/`updateCursor` (heartbeat).
-- Recovery на старте приложения (ApplicationReadyEvent): `requeueExpired()` — RUNNING с lease_until < now → QUEUED, attempt+1; attempt > max → FAILED (`error='exceeded max attempts'`).
+- Recovery на старте приложения (ApplicationReadyEvent): `requeueExpired()` — RUNNING с lease_until < now → `cancel_requested=true` → сразу CANCELLED (не заново в работу); attempt > maxAttempts → сразу FAILED (`error='exceeded max attempts'`); остальные → QUEUED БЕЗ инкремента attempt (его растит только claimNext).
 - Ошибка handler'а: FAILED, error=stacktrace-message, per_item_errors сохранены; retry НЕ автоматический (в отличие от page_index_queue — массовые операции требуют ручного перезапуска; auto-retry=YAGNI).
 
 **Проверки этапа 2 (integration, по образцу PageIndexQueueIntegrationTest):**
